@@ -3,9 +3,13 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/render-oss/render-mcp-server/pkg/client"
@@ -246,7 +250,7 @@ func queryPostgres(postgresRepo *Repo) server.ServerTool {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
 
-			config, err := pgx.ParseConfig(connectionInfo.ExternalConnectionString)
+			config, err := parseExternalPostgresConfig(connectionInfo.ExternalConnectionString)
 			if err != nil {
 				return mcp.NewToolResultErrorFromErr("Error parsing connection string", err), nil
 			}
@@ -296,6 +300,37 @@ func queryPostgres(postgresRepo *Repo) server.ServerTool {
 			return result, nil
 		},
 	}
+}
+
+func parseExternalPostgresConfig(connectionString string) (*pgx.ConnConfig, error) {
+	config, err := pgx.ParseConfig(connectionString)
+	if err != nil {
+		return nil, err
+	}
+	if config.TLSConfig == nil {
+		// An effective sslmode of allow or disable starts with plaintext.
+		connectionURL, err := url.Parse(connectionString)
+		if err != nil || (connectionURL.Scheme != "postgres" && connectionURL.Scheme != "postgresql") {
+			return nil, errors.New("invalid external Postgres connection URL")
+		}
+		if connectionURL.RawQuery != "" {
+			connectionURL.RawQuery += "&"
+		}
+		connectionURL.RawQuery += "sslmode=require"
+		config, err = pgx.ParseConfig(connectionURL.String())
+		if err != nil {
+			return nil, err
+		}
+		if config.TLSConfig == nil {
+			return nil, errors.New("external Postgres connections require TLS")
+		}
+	}
+
+	// Keep pgx's TLS settings and alternate hosts, and exclude plaintext attempts.
+	config.Fallbacks = slices.DeleteFunc(config.Fallbacks, func(fallback *pgconn.FallbackConfig) bool {
+		return fallback.TLSConfig == nil
+	})
+	return config, nil
 }
 
 // maxQueryResultBytes bounds the JSON that query_render_postgres holds in

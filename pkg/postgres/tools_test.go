@@ -9,7 +9,9 @@ import (
 	"regexp"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	pgclient "github.com/render-oss/render-mcp-server/pkg/client/postgres"
@@ -96,6 +98,82 @@ func TestCreatePostgresTool(t *testing.T) {
 			assert.Equal(t, tt.expectedPlan, requestBody.Plan)
 		})
 	}
+}
+
+func TestQueryPostgresToolDoesNotFallBackToPlaintext(t *testing.T) {
+	t.Setenv("PGSSLMODE", "")
+	// sslnegotiation=direct sends a TLS ClientHello instead of an SSLRequest.
+	t.Setenv("PGSSLNEGOTIATION", "postgres")
+	for _, sslMode := range []string{"", "prefer", "allow", "disable"} {
+		t.Run("sslmode="+sslMode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(createTestContext(t, "own-123"), 5*time.Second)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer listener.Close()
+
+			startupMessages := make(chan []pgproto3.FrontendMessage, 1)
+			go func() {
+				var messages []pgproto3.FrontendMessage
+				defer func() { startupMessages <- messages }()
+				for {
+					conn, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					_ = conn.SetReadDeadline(deadline)
+					message, _ := pgproto3.NewBackend(conn, conn).ReceiveStartupMessage()
+					messages = append(messages, message)
+					// Drop the connection before TLS negotiation can proceed.
+					_ = conn.Close()
+				}
+			}()
+
+			connectionURL := fmt.Sprintf("postgresql://user:pass@%s/db", listener.Addr())
+			if sslMode != "" {
+				connectionURL += "?sslmode=" + sslMode
+			}
+			fakeClient := &fakes.FakePostgresRepoClient{}
+			fakeClient.RetrievePostgresWithResponseReturns(&client.RetrievePostgresResponse{
+				JSON200: &client.PostgresDetail{
+					Id:          "dpg-123",
+					IpAllowList: []client.CidrBlockAndDescription{{CidrBlock: "0.0.0.0/0"}},
+				},
+				HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+			}, nil)
+			fakeClient.RetrievePostgresConnectionInfoWithResponseReturns(&client.RetrievePostgresConnectionInfoResponse{
+				JSON200:      &client.PostgresConnectionInfo{ExternalConnectionString: connectionURL},
+				HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+			}, nil)
+
+			request := mcp.CallToolRequest{}
+			request.Params.Arguments = map[string]any{"postgresId": "dpg-123", "sql": "SELECT 1"}
+			result, err := queryPostgres(NewRepo(fakeClient)).Handler(ctx, request)
+			require.NoError(t, listener.Close())
+			require.Equal(t, []pgproto3.FrontendMessage{&pgproto3.SSLRequest{}}, <-startupMessages)
+			require.NoError(t, err)
+			require.True(t, result.IsError)
+		})
+	}
+}
+
+func TestParseExternalPostgresConfigPreservesTLSVerification(t *testing.T) {
+	const connectionURL = "postgresql://user:pass@db.example.com/db?connect_timeout=5"
+	t.Setenv("PGSSLMODE", "verify-full")
+
+	config, err := parseExternalPostgresConfig(connectionURL)
+	require.NoError(t, err)
+	require.NotNil(t, config.TLSConfig)
+	assert.False(t, config.TLSConfig.InsecureSkipVerify)
+	assert.Equal(t, "db.example.com", config.TLSConfig.ServerName)
+	assert.Equal(t, 5*time.Second, config.ConnectTimeout)
+
+	config, err = parseExternalPostgresConfig(connectionURL + "&sslmode=verify-ca")
+	require.NoError(t, err)
+	require.NotNil(t, config.TLSConfig)
+	assert.NotNil(t, config.TLSConfig.VerifyPeerCertificate)
 }
 
 func TestQueryPostgresToolIPAllowList(t *testing.T) {
