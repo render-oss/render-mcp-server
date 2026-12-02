@@ -2,6 +2,7 @@ package workspace_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	blueprintclient "github.com/render-oss/render-mcp-server/pkg/client/blueprints"
+	"github.com/render-oss/render-mcp-server/pkg/config"
 	"github.com/render-oss/render-mcp-server/pkg/logging"
 	"github.com/render-oss/render-mcp-server/pkg/session"
 	"github.com/render-oss/render-mcp-server/pkg/workspace"
@@ -128,6 +130,96 @@ func TestScopeToolsExplainsHowToRecoverWithoutSessionState(t *testing.T) {
 	assert.Contains(t, message, "retry")
 	assert.Contains(t, message, "original tool")
 	assert.Contains(t, message, "workspaceId")
+}
+
+func TestScopeToolsUsesSoleWorkspaceWhenNoneSelected(t *testing.T) {
+	const workspaceID = "tea-only"
+
+	ctx := contextWithHTTPSession(t, session.NewInMemoryStore(), "fresh-session")
+	ownerClient := &fakeOwnerClient{
+		owners: map[string]*client.Owner{workspaceID: {Id: workspaceID}},
+	}
+	var handledWorkspace string
+	scopedTool := soleWorkspaceTestTool(ownerClient, true, func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var err error
+		handledWorkspace, err = session.FromContext(ctx).GetWorkspace(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return mcp.NewToolResultText("ok"), nil
+	})
+
+	result, err := scopedTool.Handler(ctx, toolRequest(nil))
+
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	assert.Equal(t, workspaceID, handledWorkspace)
+	// A limit of 1 would hide a second workspace and silently pick one of them.
+	assert.Equal(t, []int{2}, ownerClient.listLimits)
+	_, err = session.FromContext(ctx).GetWorkspace(ctx)
+	assert.ErrorIs(t, err, config.ErrNoWorkspace)
+}
+
+func TestScopeToolsRequiresWorkspaceChoiceWithoutSoleWorkspace(t *testing.T) {
+	soleOwner := map[string]*client.Owner{"tea-only": {Id: "tea-only"}}
+	tests := []struct {
+		name        string
+		enabled     bool
+		ownerClient *fakeOwnerClient
+		listCalls   int
+	}{
+		{name: "feature disabled", ownerClient: &fakeOwnerClient{owners: soleOwner}},
+		{
+			name:    "two workspaces",
+			enabled: true,
+			ownerClient: &fakeOwnerClient{owners: map[string]*client.Owner{
+				"tea-a": {Id: "tea-a"},
+				"tea-b": {Id: "tea-b"},
+			}},
+			listCalls: 1,
+		},
+		{
+			name:        "list fails",
+			enabled:     true,
+			ownerClient: &fakeOwnerClient{listErr: errors.New("boom")},
+			listCalls:   1,
+		},
+		{
+			name:        "owner missing from response",
+			enabled:     true,
+			ownerClient: &fakeOwnerClient{owners: map[string]*client.Owner{"tea-only": nil}},
+			listCalls:   1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scopedTool := soleWorkspaceTestTool(tt.ownerClient, tt.enabled, func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				_, err := session.FromContext(ctx).GetWorkspace(ctx)
+				if err != nil {
+					return mcp.NewToolResultError(err.Error()), nil
+				}
+				return mcp.NewToolResultText("ok"), nil
+			})
+
+			result, err := scopedTool.Handler(
+				contextWithHTTPSession(t, session.NewInMemoryStore(), "fresh-session"),
+				toolRequest(nil),
+			)
+
+			require.NoError(t, err)
+			require.True(t, result.IsError)
+			assert.Equal(t, config.ErrNoWorkspace.Error(), result.Content[0].(mcp.TextContent).Text)
+			assert.Equal(t, tt.listCalls, tt.ownerClient.totalCalls())
+		})
+	}
+}
+
+func soleWorkspaceTestTool(ownerClient *fakeOwnerClient, enabled bool, handler server.ToolHandlerFunc) server.ServerTool {
+	resolver := workspace.NewResolver(ownerClient)
+	resolver.UseSoleWorkspace = enabled
+	baseTool := server.ServerTool{Tool: mcp.NewTool("workspace_sensitive_tool"), Handler: handler}
+	return workspace.ScopeTools(resolver, workspace.AddWorkspaceIDParam(baseTool)...)[0]
 }
 
 func TestScopeToolsRejectsInaccessibleWorkspaceIDBeforeCallingTool(t *testing.T) {
@@ -725,10 +817,36 @@ type fakeOwnerClient struct {
 	keyValues     map[string]*client.KeyValueDetail
 	blueprints    map[string]*blueprintclient.BlueprintDetail
 	ownerErr      error
+	listErr       error
+	listLimits    []int
 	resourceErr   error
 	forbidden     map[string]bool
 	calls         int
 	resourceCalls int
+}
+
+func (f *fakeOwnerClient) ListOwnersWithResponse(
+	_ context.Context,
+	params *client.ListOwnersParams,
+	_ ...client.RequestEditorFn,
+) (*client.ListOwnersResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.calls++
+	f.listLimits = append(f.listLimits, *params.Limit)
+
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	owners := []client.OwnerWithCursor{}
+	for _, owner := range f.owners {
+		owners = append(owners, client.OwnerWithCursor{Owner: owner})
+	}
+	return &client.ListOwnersResponse{
+		JSON200:      &owners,
+		HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+	}, nil
 }
 
 func (f *fakeOwnerClient) RetrieveOwnerWithResponse(

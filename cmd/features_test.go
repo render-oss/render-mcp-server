@@ -81,5 +81,5 @@ func TestFeaturesRejectUnknownNames(t *testing.T) {
 	require.Equal(t, "unknown feature", record["msg"])
 	require.Equal(t, featuresEnabledEnv, record["env"])
 	require.Equal(t, "typo", record["feature"])
-	require.Equal(t, []any{featureDurability21}, record["known_features"])
+	require.Equal(t, []any{featureDurability21, featureSoleWorkspace}, record["known_features"])
 }
