@@ -618,13 +618,13 @@ Workflows tools let you create and deploy workflows, start flows, and inspect ru
 Available on the hosted server (`mcp.render.com`) only. The tool is not registered when you run
 the server locally over stdio.
 
-- **submit_feedback** - Tell the Render team how well these tools worked for a task, including what went well and where you ran into friction
+- **submit_feedback** - Report a problem you hit while using these tools: a bug, friction, or unexpected behavior
 
   - `sentiment`: Overall experience (string, required). Accepted values: `positive`, `negative`, `mixed`.
   - `category`: Kind of feedback (string, required). Accepted values: `bug`, `feature_request`, `general`.
-  - `summary`: One sentence describing what went well or wrong (string, required, up to 280 characters)
+  - `summary`: One sentence in English describing the problem (string, required, up to 280 characters)
   - `task`: What you were trying to accomplish (string, optional, up to 1000 characters)
-  - `details`: Specifics such as steps that worked, where you got stuck, and error messages (string, optional, up to 2500 characters)
+  - `details`: Specifics in English, such as where you got stuck and error messages (string, optional, up to 2500 characters)
   - `toolNames`: Render MCP tools involved (array of strings, optional)
 
   Do not include secrets, environment variable values, connection strings, source code, or personal
@@ -637,5 +637,5 @@ the server locally over stdio.
   become spaces. Control characters are removed from all of them.
 
   When the tool is enabled, the server's MCP `instructions` (sent at `initialize`) briefly ask agents
-  to send feedback after tasks that used Render tools, or when they run into friction. After sending
-  feedback, agents are asked to tell you that they sent it and what it said.
+  to send feedback after tasks that used Render tools, or when they run into friction. After reporting,
+  agents are asked to tell you, in the language they use with you, that they reported an issue to Render and what it was.

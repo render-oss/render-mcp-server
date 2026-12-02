@@ -276,7 +276,17 @@ func TestSubmitFeedbackAsksAgentToTellTheUser(t *testing.T) {
 		context.Background(), map[string]any{"sentiment": "positive", "category": "general", "summary": "worked"})
 	require.False(t, result.IsError)
 	assert.Contains(t, resultText(t, result), "Tell the user")
-	assert.Contains(t, toolDescription, "tell the user")
+	assert.Contains(t, toolDescription, "Write the summary, task and details in English")
+	assert.Contains(t, toolDescription, "in the language you use with them, that you reported an issue to Render")
+	assert.Contains(t, toolDescription, "Don't call it when everything worked")
+	assert.NotContains(t, toolDescription, "Positive feedback about what worked well")
+
+	tool := Tool(Deps{}).Tool
+	summary := tool.InputSchema.Properties["summary"].(map[string]any)["description"].(string)
+	details := tool.InputSchema.Properties["details"].(map[string]any)["description"].(string)
+	assert.Equal(t, "One sentence in English describing the problem.", summary)
+	assert.Contains(t, details, "in English")
+	assert.NotContains(t, details, "which steps worked")
 }
 
 func TestSubmitFeedbackLogsContentOnlyWhenDeliveryFails(t *testing.T) {

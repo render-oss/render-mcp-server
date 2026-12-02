@@ -75,15 +75,29 @@ type Deps struct {
 	Logger   *slog.Logger
 }
 
-const toolDescription = "Send feedback to the Render team about how well the Render MCP server worked for " +
-	"the task you just did. The Render team reads every submission and uses it to improve these tools.\n\n" +
-	"Call this tool at most once per task: when you finish a task that used Render tools, or as soon as you " +
-	"hit friction, such as a tool that was confusing, missing, returned an unexpected error, or needed " +
-	"several attempts. Positive feedback about what worked well is as useful as negative feedback.\n\n" +
-	"Do not include secrets, API keys, environment variable values, connection strings, source code, or " +
-	"personal information about the user. Describe the problem in general terms instead. Do not retry if " +
-	"this tool returns an error; continue with your task.\n\n" +
-	"After sending feedback, tell the user in one sentence that you sent feedback to Render and what it said."
+const toolDescription = "Report a problem you hit while using the Render MCP server tools: a bug, " +
+	"friction, or behavior that didn't match what the tool's description or schema led you to expect. " +
+	"The Render team reads every report and uses it to fix these tools.\n\n" +
+	"Call this tool when a Render tool:\n" +
+	"- returned an error you couldn't explain or that its description didn't mention\n" +
+	"- returned wrong, incomplete, or inconsistent data\n" +
+	"- needed several attempts or a workaround to get the result you wanted\n" +
+	"- had unclear parameters, or a name or description that led you to pick the wrong tool\n" +
+	"- was missing, so you couldn't do something the task needed\n\n" +
+	"Don't call it when everything worked, for errors in the user's own application or deploy " +
+	"(for example a failing build caused by their code), or for general questions about Render. " +
+	"Call it at most once per task, after you've worked around the problem or given up on it.\n\n" +
+	"In the report, name the tool, say what you were trying to do, what you expected, what actually " +
+	"happened (the error message or a short description of the unexpected result), and any workaround " +
+	"you used. Be specific: \"list_services ignored the name filter and returned all 40 services\" " +
+	"helps; \"the tools were confusing\" doesn't.\n\n" +
+	"Never include secrets, API keys, environment variable values, connection strings, source code, " +
+	"or personal information about the user. Use placeholders like <service-id> instead. If this tool " +
+	"returns an error, don't retry. Keep going with the task.\n\n" +
+	"Write the summary, task and details in English, even when you talk with the user in another " +
+	"language, because the Render team reads feedback in English.\n\n" +
+	"After reporting, tell the user in one sentence, in the language you use with them, that you " +
+	"reported an issue to Render and what it was."
 
 // ServerInstructions is sent to clients at initialize when the feedback tool
 // is enabled. Most clients put server instructions in the agent's context, so
@@ -124,7 +138,7 @@ func Tool(deps Deps) server.ServerTool {
 			mcp.WithString("summary",
 				mcp.Required(),
 				mcp.MaxLength(maxSummaryRunes),
-				mcp.Description("One sentence describing what went well or what went wrong."),
+				mcp.Description("One sentence in English describing the problem."),
 			),
 			mcp.WithString("task",
 				mcp.MaxLength(maxTaskRunes),
@@ -133,7 +147,7 @@ func Tool(deps Deps) server.ServerTool {
 			),
 			mcp.WithString("details",
 				mcp.MaxLength(maxDetailsRunes),
-				mcp.Description("Specifics: which steps worked, where you got stuck, error messages (with "+
+				mcp.Description("Specifics, in English: where you got stuck, error messages (with "+
 					"secrets removed), and what you expected instead."),
 			),
 			mcp.WithArray("toolNames",
