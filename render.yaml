@@ -20,6 +20,9 @@ services:
     sync: false
   - key: OAUTH_INTROSPECTION_SERVICE_TOKEN
     sync: false
+  # Slack incoming webhook for the submit_feedback tool. Unset disables the tool.
+  - key: FEEDBACK_SLACK_WEBHOOK_URL
+    sync: false
   - key: REDIS_URL
     fromService:
       name: mcp-kv

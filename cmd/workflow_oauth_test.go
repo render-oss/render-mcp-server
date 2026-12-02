@@ -12,13 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"path/filepath"
+
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/render-oss/render-mcp-server/pkg/authn"
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	"github.com/render-oss/render-mcp-server/pkg/oauth"
 	"github.com/render-oss/render-mcp-server/pkg/session"
 	"github.com/stretchr/testify/require"
-	"path/filepath"
 )
 
 const (

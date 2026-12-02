@@ -610,3 +610,30 @@ Workflows tools let you create and deploy workflows, start flows, and inspect ru
   - `workspaceId`: Workspace to use (string, optional)
 
   Cancellation cannot be undone.
+
+### Feedback
+
+Available on the hosted server (`mcp.render.com`) only. The tool is not registered when you run
+the server locally over stdio.
+
+- **submit_feedback** - Tell the Render team how well these tools worked for a task, including what went well and where you ran into friction
+
+  - `sentiment`: Overall experience (string, required). Accepted values: `positive`, `negative`, `mixed`.
+  - `category`: Kind of feedback (string, required). Accepted values: `bug`, `feature_request`, `general`.
+  - `summary`: One sentence describing what went well or wrong (string, required, up to 280 characters)
+  - `task`: What you were trying to accomplish (string, optional, up to 1000 characters)
+  - `details`: Specifics such as steps that worked, where you got stuck, and error messages (string, optional, up to 2500 characters)
+  - `toolNames`: Render MCP tools involved (array of strings, optional)
+
+  Do not include secrets, environment variable values, connection strings, source code, or personal
+  information. The server adds your MCP client name and version and your Render user ID. It also adds
+  your MCP session ID and the workspace selected in that session, but only when the session was
+  started with the same credential and that credential can read the workspace.
+
+  Submissions require valid Render credentials. They are limited to 10 per user per hour, and 100
+  per hour across all users. `details` keeps its line breaks; in the other text fields, line breaks
+  become spaces. Control characters are removed from all of them.
+
+  When the tool is enabled, the server's MCP `instructions` (sent at `initialize`) briefly ask agents
+  to send feedback after tasks that used Render tools, or when they run into friction. After sending
+  feedback, agents are asked to tell you that they sent it and what it said.

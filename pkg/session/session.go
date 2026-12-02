@@ -44,3 +44,10 @@ func (r *requestSession) SetWorkspace(ctx context.Context, workspaceID string) e
 	}
 	return r.Session.SetWorkspace(ctx, workspaceID)
 }
+
+// TryFromContext returns the session stored in ctx, if any. Use it where a
+// missing session is not an error, such as best-effort metadata collection.
+func TryFromContext(ctx context.Context) (Session, bool) {
+	s, ok := ctx.Value(sessionCtxKey).(Session)
+	return s, ok && s != nil
+}

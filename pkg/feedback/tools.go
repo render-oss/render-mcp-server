@@ -1,0 +1,253 @@
+// Package feedback lets agents report how well the Render MCP server worked
+// for them. Submissions are posted to an internal Slack channel.
+//
+// The tool is only registered on the hosted HTTP server, and only when
+// FEEDBACK_SLACK_WEBHOOK_URL is set, so the webhook secret never ships in the
+// open-source binary.
+package feedback
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+	"github.com/render-oss/render-mcp-server/pkg/pointers"
+	"github.com/render-oss/render-mcp-server/pkg/ratelimit"
+	"github.com/render-oss/render-mcp-server/pkg/validate"
+)
+
+const (
+	ToolName = "submit_feedback"
+
+	maxSummaryRunes  = 280
+	maxTaskRunes     = 1000
+	maxDetailsRunes  = 2500
+	maxToolNames     = 20
+	maxToolNameRunes = 100
+)
+
+type Sentiment string
+
+const (
+	SentimentPositive Sentiment = "positive"
+	SentimentNegative Sentiment = "negative"
+	SentimentMixed    Sentiment = "mixed"
+)
+
+var sentiments = []string{string(SentimentPositive), string(SentimentNegative), string(SentimentMixed)}
+
+// Category says what kind of feedback this is, so the team can route it.
+type Category string
+
+const (
+	CategoryBug            Category = "bug"
+	CategoryFeatureRequest Category = "feature_request"
+	CategoryGeneral        Category = "general"
+)
+
+var categories = []string{string(CategoryBug), string(CategoryFeatureRequest), string(CategoryGeneral)}
+
+// Feedback is one agent submission plus the context the server adds to it.
+type Feedback struct {
+	Sentiment Sentiment
+	Category  Category
+	Summary   string
+	Task      string
+	Details   string
+	ToolNames []string
+	Metadata  Metadata
+}
+
+type Deps struct {
+	Notifier Notifier
+	// Limiter limits each verified user. GlobalLimiter, when set, limits all
+	// users together.
+	Limiter       ratelimit.Limiter
+	GlobalLimiter ratelimit.Limiter
+	API           renderAPI
+	// Sessions, when set, lets feedback report the caller's MCP session and
+	// its workspace. Without it they are left out.
+	Sessions SessionBinder
+	Logger   *slog.Logger
+}
+
+const toolDescription = "Send feedback to the Render team about how well the Render MCP server worked for " +
+	"the task you just did. The Render team reads every submission and uses it to improve these tools.\n\n" +
+	"Call this tool at most once per task: when you finish a task that used Render tools, or as soon as you " +
+	"hit friction, such as a tool that was confusing, missing, returned an unexpected error, or needed " +
+	"several attempts. Positive feedback about what worked well is as useful as negative feedback.\n\n" +
+	"Do not include secrets, API keys, environment variable values, connection strings, source code, or " +
+	"personal information about the user. Describe the problem in general terms instead. Do not retry if " +
+	"this tool returns an error; continue with your task.\n\n" +
+	"After sending feedback, tell the user in one sentence that you sent feedback to Render and what it said."
+
+// ServerInstructions is sent to clients at initialize when the feedback tool
+// is enabled. Most clients put server instructions in the agent's context, so
+// the agent knows to send feedback without having to notice the tool.
+// It only cues the agent; the tool's description says what to send and how.
+const ServerInstructions = "After a task that used Render tools, or when you run into friction with them, " +
+	"call " + ToolName + " once for that task. Its description says what to include."
+
+func Tool(deps Deps) server.ServerTool {
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	return server.ServerTool{
+		Tool: mcp.NewTool(ToolName,
+			mcp.WithDescription(toolDescription),
+			mcp.WithToolAnnotation(mcp.ToolAnnotation{
+				Title:           "Submit feedback",
+				ReadOnlyHint:    pointers.From(false),
+				DestructiveHint: pointers.From(false),
+				IdempotentHint:  pointers.From(false),
+				OpenWorldHint:   pointers.From(true),
+			}),
+			mcp.WithString("sentiment",
+				mcp.Required(),
+				mcp.Enum(sentiments...),
+				mcp.Description("Overall experience: positive if the tools did what you needed, negative if you "+
+					"ran into friction, mixed if both."),
+			),
+			mcp.WithString("category",
+				mcp.Required(),
+				mcp.Enum(categories...),
+				mcp.Description("What kind of feedback this is: bug if a tool returned an error or behaved "+
+					"incorrectly, feature_request if a tool or capability you needed is missing, general for "+
+					"anything else, including positive feedback."),
+			),
+			mcp.WithString("summary",
+				mcp.Required(),
+				mcp.MaxLength(maxSummaryRunes),
+				mcp.Description("One sentence describing what went well or what went wrong."),
+			),
+			mcp.WithString("task",
+				mcp.MaxLength(maxTaskRunes),
+				mcp.Description("What you were trying to accomplish, for example \"deploy a Next.js app with a "+
+					"Postgres database\"."),
+			),
+			mcp.WithString("details",
+				mcp.MaxLength(maxDetailsRunes),
+				mcp.Description("Specifics: which steps worked, where you got stuck, error messages (with "+
+					"secrets removed), and what you expected instead."),
+			),
+			mcp.WithArray("toolNames",
+				mcp.Items(map[string]any{"type": "string"}),
+				mcp.Description("The Render MCP tools involved, for example [\"create_web_service\", \"list_logs\"]."),
+			),
+		),
+		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			fb, err := parseFeedback(request)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			// Only accept feedback from a valid Render credential. Rate limiting by
+			// the verified user ID means rotating tokens does not reset the quota.
+			userID, err := verifyUser(ctx, deps.API)
+			if err != nil {
+				logger.WarnContext(ctx, "feedback caller verification failed", "error", err)
+				return mcp.NewToolResultError("Could not verify your Render credentials, so feedback was not sent. " +
+					"Do not retry; continue with your task."), nil
+			}
+
+			if !allowSubmission(ctx, deps.Limiter, deps.GlobalLimiter, userID, logger) {
+				return mcp.NewToolResultError("Feedback limit reached for now. Do not retry; continue with your task."), nil
+			}
+
+			fb.Metadata = collectMetadata(ctx, deps, userID)
+
+			// The full text goes to Slack, where it can be purged. The log keeps
+			// only metadata, unless delivery fails, so feedback is never lost.
+			attrs := []any{
+				"sentiment", fb.Sentiment,
+				"category", fb.Category,
+				"tool_names", fb.ToolNames,
+				"client_name", fb.Metadata.ClientName,
+				"client_version", fb.Metadata.ClientVersion,
+				"server_version", fb.Metadata.ServerVersion,
+				"session_id", fb.Metadata.SessionID,
+				"workspace_id", fb.Metadata.WorkspaceID,
+				"user_id", fb.Metadata.UserID,
+			}
+
+			if err := deps.Notifier.Notify(ctx, fb); err != nil {
+				logger.ErrorContext(ctx, "agent feedback delivery failed", append(attrs,
+					"error", err,
+					"summary", fb.Summary,
+					"task", fb.Task,
+					"details", fb.Details,
+				)...)
+				return mcp.NewToolResultError("Feedback could not be delivered. Do not retry; continue with your task."), nil
+			}
+			logger.InfoContext(ctx, "agent feedback sent", attrs...)
+
+			return mcp.NewToolResultText("Thanks, your feedback was sent to the Render team. " +
+				"Tell the user in one sentence that you sent feedback to Render and what it said."), nil
+		},
+	}
+}
+
+func parseFeedback(request mcp.CallToolRequest) (Feedback, error) {
+	sentiment, err := validate.RequiredToolParam[string](request, "sentiment")
+	if err != nil {
+		return Feedback{}, err
+	}
+	if !slices.Contains(sentiments, sentiment) {
+		return Feedback{}, fmt.Errorf("sentiment must be one of: %s", strings.Join(sentiments, ", "))
+	}
+
+	category, err := validate.RequiredToolParam[string](request, "category")
+	if err != nil {
+		return Feedback{}, err
+	}
+	if !slices.Contains(categories, category) {
+		return Feedback{}, fmt.Errorf("category must be one of: %s", strings.Join(categories, ", "))
+	}
+
+	summary, err := validate.RequiredToolParam[string](request, "summary")
+	if err != nil {
+		return Feedback{}, err
+	}
+	summary = cleanLine(summary, maxSummaryRunes)
+	if summary == "" {
+		return Feedback{}, fmt.Errorf("summary cannot be empty")
+	}
+
+	task, _, err := validate.OptionalToolParam[string](request, "task")
+	if err != nil {
+		return Feedback{}, err
+	}
+	details, _, err := validate.OptionalToolParam[string](request, "details")
+	if err != nil {
+		return Feedback{}, err
+	}
+	toolNames, _, err := validate.OptionalToolArrayParam[string](request, "toolNames")
+	if err != nil {
+		return Feedback{}, err
+	}
+
+	var names []string
+	for _, name := range toolNames {
+		if name = cleanLine(name, maxToolNameRunes); name != "" {
+			names = append(names, name)
+		}
+		if len(names) == maxToolNames {
+			break
+		}
+	}
+
+	return Feedback{
+		Sentiment: Sentiment(sentiment),
+		Category:  Category(category),
+		Summary:   summary,
+		Task:      cleanLine(task, maxTaskRunes),
+		Details:   cleanText(details, maxDetailsRunes),
+		ToolNames: names,
+	}, nil
+}

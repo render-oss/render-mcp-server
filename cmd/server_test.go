@@ -27,6 +27,7 @@ import (
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	blueprintclient "github.com/render-oss/render-mcp-server/pkg/client/blueprints"
 	"github.com/render-oss/render-mcp-server/pkg/config"
+	"github.com/render-oss/render-mcp-server/pkg/feedback"
 	"github.com/render-oss/render-mcp-server/pkg/logging"
 	"github.com/render-oss/render-mcp-server/pkg/oauth"
 	"github.com/render-oss/render-mcp-server/pkg/session"
@@ -1211,6 +1212,12 @@ func callHTTPTool(t *testing.T, handler http.Handler, sessionID, toolName string
 
 func postMCP(t *testing.T, handler http.Handler, sessionID, method string, params any) *httptest.ResponseRecorder {
 	t.Helper()
+	return postMCPAs(t, handler, "", sessionID, method, params)
+}
+
+// postMCPAs is postMCP with an Authorization header, when token is set.
+func postMCPAs(t *testing.T, handler http.Handler, token, sessionID, method string, params any) *httptest.ResponseRecorder {
+	t.Helper()
 	body, err := json.Marshal(mcp.JSONRPCRequest{
 		JSONRPC: mcp.JSONRPC_VERSION,
 		ID:      mcp.NewRequestId(1),
@@ -1223,7 +1230,198 @@ func postMCP(t *testing.T, handler http.Handler, sessionID, method string, param
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Mcp-Session-Id", sessionID)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	return rec
+}
+
+func TestServerInstructionsAdvertiseFeedbackOnlyWhenEnabled(t *testing.T) {
+	initialize := func(t *testing.T, s *server.MCPServer) *mcp.InitializeResult {
+		t.Helper()
+		c, err := mcpclient.NewInProcessClient(s)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		require.NoError(t, c.Start(t.Context()))
+		request := mcp.InitializeRequest{}
+		request.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
+		request.Params.ClientInfo = mcp.Implementation{Name: "test", Version: "1"}
+		result, err := c.Initialize(t.Context(), request)
+		require.NoError(t, err)
+		return result
+	}
+
+	t.Run("disabled", func(t *testing.T) {
+		result := initialize(t, newMCPServer(nil))
+		assert.NotContains(t, result.Instructions, feedback.ToolName)
+	})
+
+	t.Run("enabled", func(t *testing.T) {
+		result := initialize(t, newMCPServer(nil, withServerOptions(server.WithInstructions(feedback.ServerInstructions))))
+		assert.Contains(t, result.Instructions, feedback.ToolName)
+	})
+}
+
+type feedbackNotifier struct {
+	mu  sync.Mutex
+	got []feedback.Feedback
+}
+
+func (n *feedbackNotifier) Notify(_ context.Context, fb feedback.Feedback) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.got = append(n.got, fb)
+	return nil
+}
+
+func (n *feedbackNotifier) last(t *testing.T) feedback.Feedback {
+	t.Helper()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	require.NotEmpty(t, n.got)
+	return n.got[len(n.got)-1]
+}
+
+// feedbackAPI accepts any credential as user usr-1, who can read workspace
+// tea-mine only.
+type feedbackAPI struct{}
+
+func (feedbackAPI) GetUserWithResponse(context.Context, ...client.RequestEditorFn) (*client.GetUserResponse, error) {
+	return &client.GetUserResponse{
+		HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+		JSON200:      &client.User{Id: "usr-1"},
+	}, nil
+}
+
+func (feedbackAPI) RetrieveOwnerWithResponse(_ context.Context, ownerID string, _ ...client.RequestEditorFn) (*client.RetrieveOwnerResponse, error) {
+	if ownerID != "tea-mine" {
+		return &client.RetrieveOwnerResponse{HTTPResponse: &http.Response{StatusCode: http.StatusNotFound}}, nil
+	}
+	return &client.RetrieveOwnerResponse{
+		HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+		JSON200:      &client.Owner{Id: ownerID},
+	}, nil
+}
+
+// The server accepts any well-formed session ID from a client, so feedback
+// must report a session, and the workspace stored in it, only to the
+// credential that initialized it.
+func TestFeedbackReportsSessionOnlyToTheCredentialThatCreatedIt(t *testing.T) {
+	notifier := &feedbackNotifier{}
+	fb := feedback.New(feedback.Deps{
+		Notifier: notifier,
+		API:      feedbackAPI{},
+		Sessions: feedback.NewMemorySessionBinder(),
+	})
+	store := session.NewInMemoryStore()
+	mcpServer, handler := newStreamableHTTPServer(nil, store,
+		withServerOptions(server.WithInstructions(fb.Instructions)), withHooks(fb.AddHooks))
+	mcpServer.AddTools(fb.Tools...)
+
+	initialize := func(token string) string {
+		rec := postMCPAs(t, handler, token, "", string(mcp.MethodInitialize), mcp.InitializeParams{
+			ProtocolVersion: mcp.ProtocolVersion20250326,
+			ClientInfo:      mcp.Implementation{Name: "test", Version: "1"},
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		return rec.Header().Get("Mcp-Session-Id")
+	}
+	submit := func(token, sessionID string) feedback.Metadata {
+		rec := postMCPAs(t, handler, token, sessionID, string(mcp.MethodToolsCall), mcp.CallToolParams{
+			Name:      feedback.ToolName,
+			Arguments: map[string]any{"sentiment": "positive", "category": "general", "summary": "worked"},
+		})
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Contains(t, rec.Body.String(), "your feedback was sent")
+		return notifier.last(t).Metadata
+	}
+	setWorkspace := func(sessionID, workspaceID string) {
+		s, err := store.Get(t.Context(), sessionID)
+		require.NoError(t, err)
+		require.NoError(t, s.SetWorkspace(t.Context(), workspaceID))
+	}
+
+	sessionID := initialize("rnd_alice")
+	require.NotEmpty(t, sessionID)
+
+	t.Run("creator sees session and readable workspace", func(t *testing.T) {
+		setWorkspace(sessionID, "tea-mine")
+		md := submit("rnd_alice", sessionID)
+		assert.Equal(t, "usr-1", md.UserID)
+		assert.Equal(t, sessionID, md.SessionID)
+		assert.Equal(t, "tea-mine", md.WorkspaceID)
+	})
+
+	t.Run("workspace the caller cannot read is left out", func(t *testing.T) {
+		setWorkspace(sessionID, "tea-someone-else")
+		md := submit("rnd_alice", sessionID)
+		assert.Equal(t, sessionID, md.SessionID)
+		assert.Empty(t, md.WorkspaceID)
+	})
+
+	t.Run("another credential cannot claim the session", func(t *testing.T) {
+		setWorkspace(sessionID, "tea-mine")
+		md := submit("rnd_mallory", sessionID)
+		assert.Empty(t, md.SessionID)
+		assert.Empty(t, md.WorkspaceID)
+	})
+
+	t.Run("a session ID the server never issued is left out", func(t *testing.T) {
+		md := submit("rnd_alice", "mcp-session-00000000-0000-4000-8000-000000000000")
+		assert.Empty(t, md.SessionID)
+	})
+}
+
+// The hosted server runs several instances that share session bindings
+// through Redis but not mcp-go's in-memory sessions. Feedback sent to an
+// instance that did not handle initialize still names the client.
+func TestFeedbackReportsClientInfoFromAnotherInstance(t *testing.T) {
+	notifier := &feedbackNotifier{}
+	sessions := feedback.NewMemorySessionBinder()
+	store := session.NewInMemoryStore()
+	newInstance := func() http.Handler {
+		fb := feedback.New(feedback.Deps{Notifier: notifier, API: feedbackAPI{}, Sessions: sessions})
+		mcpServer, handler := newStreamableHTTPServer(nil, store, withHooks(fb.AddHooks))
+		mcpServer.AddTools(fb.Tools...)
+		return handler
+	}
+	first, second := newInstance(), newInstance()
+
+	rec := postMCPAs(t, first, "rnd_alice", "", string(mcp.MethodInitialize), mcp.InitializeParams{
+		ProtocolVersion: mcp.ProtocolVersion20250326,
+		ClientInfo:      mcp.Implementation{Name: "claude-code", Version: "2.1"},
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+	sessionID := rec.Header().Get("Mcp-Session-Id")
+	require.NotEmpty(t, sessionID)
+
+	rec = postMCPAs(t, second, "rnd_alice", sessionID, string(mcp.MethodToolsCall), mcp.CallToolParams{
+		Name:      feedback.ToolName,
+		Arguments: map[string]any{"sentiment": "positive", "category": "general", "summary": "worked"},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	md := notifier.last(t).Metadata
+	assert.Equal(t, sessionID, md.SessionID)
+	assert.Equal(t, "claude-code", md.ClientName)
+	assert.Equal(t, "2.1", md.ClientVersion)
+}
+
+func TestNewMCPServerRunsExtraHooks(t *testing.T) {
+	var ran bool
+	s := newMCPServer(nil, withHooks(func(h *server.Hooks) {
+		h.AddAfterInitialize(func(context.Context, any, *mcp.InitializeRequest, *mcp.InitializeResult) { ran = true })
+	}))
+	c, err := mcpclient.NewInProcessClient(s)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.Start(t.Context()))
+	request := mcp.InitializeRequest{}
+	// Session-based protocols send initialize; newer ones do not. HTTP only
+	// allows session-based protocols.
+	request.Params.ProtocolVersion = mcp.ProtocolVersion20250326
+	_, err = c.Initialize(t.Context(), request)
+	require.NoError(t, err)
+	assert.True(t, ran, "extra AfterInitialize hook did not run")
 }

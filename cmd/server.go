@@ -20,6 +20,7 @@ import (
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	"github.com/render-oss/render-mcp-server/pkg/deploy"
 	"github.com/render-oss/render-mcp-server/pkg/event"
+	"github.com/render-oss/render-mcp-server/pkg/feedback"
 	"github.com/render-oss/render-mcp-server/pkg/httpcontext"
 	"github.com/render-oss/render-mcp-server/pkg/keyvalue"
 	"github.com/render-oss/render-mcp-server/pkg/logging"
@@ -65,7 +66,32 @@ func Serve(transport string) *server.MCPServer {
 			logging.Info("using in-memory session store")
 			sessionStore = session.NewInMemoryStore()
 		}
-		mcpServer, httpTransport := newStreamableHTTPServer(apiClient, sessionStore)
+
+		// The feedback tool is hosted-only: it needs a Slack webhook secret that
+		// must never ship in the open-source stdio binary.
+		fb, err := feedback.FromEnv(apiClient, os.Getenv("REDIS_URL"), slog.Default())
+		if err != nil {
+			logging.WithError(err).Fatal("feedback tool configuration")
+		}
+		var feedbackOpts []mcpServerOption
+		if fb != nil {
+			feedbackOpts = append(feedbackOpts,
+				// Server instructions reach the agent's context at initialize, so
+				// agents learn about feedback before they read the tool list.
+				withServerOptions(server.WithInstructions(fb.Instructions)),
+				withHooks(fb.AddHooks),
+			)
+			logging.Info("feedback tool enabled",
+				logging.OneOffField("user_limit_per_hour", feedback.RateLimit),
+				logging.OneOffField("global_limit_per_hour", feedback.GlobalRateLimit))
+		} else {
+			logging.Info("feedback tool disabled", logging.OneOffField("unset_env_var", feedback.WebhookURLEnvKey))
+		}
+
+		mcpServer, httpTransport := newStreamableHTTPServer(apiClient, sessionStore, feedbackOpts...)
+		if fb != nil {
+			mcpServer.AddTools(fb.Tools...)
+		}
 
 		// OAuth resource-server support is opt-in via OAUTH_ENABLED;
 		// pkg/oauth owns the gate. Fail at boot on misconfiguration.
@@ -129,12 +155,40 @@ func toolCallLogLevelFromEnv() slog.Level {
 	return level
 }
 
-func newMCPServer(apiClient *client.ClientWithResponses) *server.MCPServer {
-	var mcpServerOpts []server.ServerOption
+// mcpServerOption adds optional behaviour to the MCP server.
+type mcpServerOption func(*mcpServerConfig)
+
+type mcpServerConfig struct {
+	opts     []server.ServerOption
+	addHooks []func(*server.Hooks)
+}
+
+func withServerOptions(opts ...server.ServerOption) mcpServerOption {
+	return func(c *mcpServerConfig) { c.opts = append(c.opts, opts...) }
+}
+
+// withHooks adds hooks alongside the logging hooks. Passing server.WithHooks
+// through withServerOptions would replace them instead.
+func withHooks(add func(*server.Hooks)) mcpServerOption {
+	return func(c *mcpServerConfig) { c.addHooks = append(c.addHooks, add) }
+}
+
+func newMCPServer(apiClient *client.ClientWithResponses, extras ...mcpServerOption) *server.MCPServer {
+	var conf mcpServerConfig
+	for _, extra := range extras {
+		extra(&conf)
+	}
+
 	hooks := new(server.Hooks)
 	logging.AddHooks(hooks)
-	mcpServerOpts = append(mcpServerOpts, server.WithHooks(hooks))
-	mcpServerOpts = append(mcpServerOpts, server.WithToolHandlerMiddleware(logging.ToolCallMiddleware))
+	for _, add := range conf.addHooks {
+		add(hooks)
+	}
+	mcpServerOpts := []server.ServerOption{
+		server.WithHooks(hooks),
+		server.WithToolHandlerMiddleware(logging.ToolCallMiddleware),
+	}
+	mcpServerOpts = append(mcpServerOpts, conf.opts...)
 
 	mcpServer := server.NewMCPServer(
 		"render-mcp-server",
@@ -146,8 +200,12 @@ func newMCPServer(apiClient *client.ClientWithResponses) *server.MCPServer {
 	return mcpServer
 }
 
-func newStreamableHTTPServer(apiClient *client.ClientWithResponses, sessionStore session.Store) (*server.MCPServer, *server.StreamableHTTPServer) {
-	mcpServer := newMCPServer(apiClient)
+func newStreamableHTTPServer(
+	apiClient *client.ClientWithResponses,
+	sessionStore session.Store,
+	extras ...mcpServerOption,
+) (*server.MCPServer, *server.StreamableHTTPServer) {
+	mcpServer := newMCPServer(apiClient, extras...)
 	transportLogger := logging.InfoAsDebugLogger()
 
 	httpTransport := server.NewStreamableHTTPServer(mcpServer,
