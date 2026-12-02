@@ -113,6 +113,7 @@ func TestWorkflowWritesRejectInvalidInputsBeforeClientCalls(t *testing.T) {
 		remove    bool
 	}{
 		{"blank repo", "repo", " ", false}, {"docker runtime", "runtime", "docker", false}, {"rust runtime", "runtime", "rust", false},
+		{"go runtime", "runtime", "go", false}, {"ruby runtime", "runtime", "ruby", false}, {"elixir runtime", "runtime", "elixir", false},
 		{"invalid runtime type", "runtime", 1, false}, {"invalid region", "region", "moon", false}, {"old autodeploy enum", "autoDeploy", "yes", false},
 		{"invalid branch", "branch", 3, false}, {"blank root", "rootDir", " ", false}, {"unknown input", "plan", "starter", false},
 		{"owner cannot be supplied", "ownerId", "tea-other", false}, {"null env", "envVars", nil, false},
@@ -151,6 +152,11 @@ func TestWorkflowWritesRejectInvalidInputsBeforeClientCalls(t *testing.T) {
 			require.Zero(t, fake.CreateWorkflowWithResponseCallCount())
 			require.Zero(t, fake.GetWorkflowWithResponseCallCount())
 			require.NotContains(t, resultText(t, result), "secret")
+			if tc.key == "runtime" && !tc.remove {
+				if s, ok := tc.value.(string); ok && strings.TrimSpace(s) != "" {
+					require.Equal(t, "runtime must be one of node, python", resultText(t, result))
+				}
+			}
 		})
 	}
 	for _, args := range []map[string]any{{}, {"workflowId": " "}, {"workflowId": "wfl-a", "commit": " "}, {"workflowId": "wfl-a", "commit": false}, {"workflowId": "wfl-a", "clearCache": true}} {
@@ -173,6 +179,9 @@ func TestAdvertisedWorkflowValuesAreAccepted(t *testing.T) {
 		var values []string
 		require.NoError(t, json.Unmarshal(data, &values))
 		require.NotEmpty(t, values)
+		if field == "runtime" {
+			require.Equal(t, []string{"node", "python"}, values)
+		}
 		for _, value := range values {
 			args := createArgs()
 			args[field] = value

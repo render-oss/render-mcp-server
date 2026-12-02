@@ -18,9 +18,12 @@ import (
 	"github.com/render-oss/render-mcp-server/pkg/validate"
 )
 
-// These generated Workflow enums have Valid but no Values helpers yet. Use
-// their generated constants, as RegionEnumValues does, rather than API strings.
-var workflowRuntimes = mcpserver.EnumValuesFromClientType(workflowclient.Node, workflowclient.Python, workflowclient.Go, workflowclient.Ruby, workflowclient.Elixir)
+// The generated workflowclient.Runtime enum includes runtimes that Workflows
+// does not have SDK support for yet; restrict create_workflow to node and python.
+var workflowRuntimes = mcpserver.EnumValuesFromClientType(workflowclient.Node, workflowclient.Python)
+
+// workflowclient.AutoDeployTrigger has Valid but no Values helper yet; use its
+// generated constants, as RegionEnumValues does, rather than raw API strings.
 var workflowAutoDeploy = mcpserver.EnumValuesFromClientType(workflowclient.Commit, workflowclient.ChecksPass, workflowclient.Off)
 
 func writeTool(spec toolSpec) server.ServerTool {
@@ -70,7 +73,7 @@ func createWorkflow(r *Repo) server.ServerTool {
 		Options: []mcp.ToolOption{
 			idOption("name", "Name of the new workflow; must not be blank"),
 			idOption("repo", "Git repository URL Render can clone. Pass its branch separately; do not include credentials in the URL"),
-			mcp.WithString("runtime", mcp.Required(), mcp.Enum(workflowRuntimes...), mcp.Description("Workflow language runtime")),
+			mcp.WithString("runtime", mcp.Required(), mcp.Enum(workflowRuntimes...), mcp.Description("Workflow language runtime: node (TypeScript/JavaScript) or python")),
 			idOption("buildCommand", "Command that installs dependencies and builds the workflow; must not be blank"),
 			idOption("runCommand", "Command that registers the workflow's tasks; must not be blank"),
 			filterOption("branch", "Repository branch; omit to use the repository's default branch"),

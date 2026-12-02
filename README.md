@@ -511,7 +511,7 @@ Workflows tools let you create and deploy workflows, start flows, and inspect ru
 
   - `name`: Workflow name (string, required)
   - `repo`: Git repository URL Render can clone, without credentials (string, required)
-  - `runtime`: Workflow runtime (string, required). Accepted values: `node`, `python`, `go`, `ruby`, `elixir`.
+  - `runtime`: Workflow runtime (string, required). Accepted values: `node`, `python`.
   - `buildCommand`: Dependency installation and build command (string, required)
   - `runCommand`: Command that registers the workflow's tasks (string, required)
   - `branch`: Repository branch; omit for the default branch (string, optional)
