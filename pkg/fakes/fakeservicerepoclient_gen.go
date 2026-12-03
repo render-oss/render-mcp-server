@@ -65,6 +65,17 @@ type FakeServiceRepoClient struct {
 		result1 *client.ListServicesResponse
 		result2 error
 	}
+	ResumeServiceWithResponseStub        func(context.Context, client.ServiceIdParam, ...client.RequestEditorFn) (*client.ResumeServiceResponse, error)
+	resumeServiceWithResponseMutex       sync.RWMutex
+	resumeServiceWithResponseArgsForCall []FakeServiceRepoClientResumeServiceWithResponseArgs
+	resumeServiceWithResponseReturns     struct {
+		result1 *client.ResumeServiceResponse
+		result2 error
+	}
+	resumeServiceWithResponseReturnsOnCall map[int]struct {
+		result1 *client.ResumeServiceResponse
+		result2 error
+	}
 	RetrieveServiceWithResponseStub        func(context.Context, string, ...client.RequestEditorFn) (*client.RetrieveServiceResponse, error)
 	retrieveServiceWithResponseMutex       sync.RWMutex
 	retrieveServiceWithResponseArgsForCall []FakeServiceRepoClientRetrieveServiceWithResponseArgs
@@ -85,6 +96,17 @@ type FakeServiceRepoClient struct {
 	}
 	runCronJobWithResponseReturnsOnCall map[int]struct {
 		result1 *client.RunCronJobResponse
+		result2 error
+	}
+	SuspendServiceWithResponseStub        func(context.Context, client.ServiceIdParam, ...client.RequestEditorFn) (*client.SuspendServiceResponse, error)
+	suspendServiceWithResponseMutex       sync.RWMutex
+	suspendServiceWithResponseArgsForCall []FakeServiceRepoClientSuspendServiceWithResponseArgs
+	suspendServiceWithResponseReturns     struct {
+		result1 *client.SuspendServiceResponse
+		result2 error
+	}
+	suspendServiceWithResponseReturnsOnCall map[int]struct {
+		result1 *client.SuspendServiceResponse
 		result2 error
 	}
 	UpdateEnvVarsForServiceWithResponseStub        func(context.Context, string, []clienta.EnvVarInput, ...client.RequestEditorFn) (*client.UpdateEnvVarsForServiceResponse, error)
@@ -140,6 +162,13 @@ type FakeServiceRepoClientListServicesWithResponseArgs struct {
 	Arg3 []client.RequestEditorFn
 }
 
+// FakeServiceRepoClientResumeServiceWithResponseArgs holds the arguments of one call to ResumeServiceWithResponse.
+type FakeServiceRepoClientResumeServiceWithResponseArgs struct {
+	Arg1 context.Context
+	Arg2 client.ServiceIdParam
+	Arg3 []client.RequestEditorFn
+}
+
 // FakeServiceRepoClientRetrieveServiceWithResponseArgs holds the arguments of one call to RetrieveServiceWithResponse.
 type FakeServiceRepoClientRetrieveServiceWithResponseArgs struct {
 	Arg1 context.Context
@@ -151,6 +180,13 @@ type FakeServiceRepoClientRetrieveServiceWithResponseArgs struct {
 type FakeServiceRepoClientRunCronJobWithResponseArgs struct {
 	Arg1 context.Context
 	Arg2 client.CronJobIdParam
+	Arg3 []client.RequestEditorFn
+}
+
+// FakeServiceRepoClientSuspendServiceWithResponseArgs holds the arguments of one call to SuspendServiceWithResponse.
+type FakeServiceRepoClientSuspendServiceWithResponseArgs struct {
+	Arg1 context.Context
+	Arg2 client.ServiceIdParam
 	Arg3 []client.RequestEditorFn
 }
 
@@ -537,6 +573,81 @@ func (fake *FakeServiceRepoClient) ListServicesWithResponseReturnsOnCall(i int, 
 	}{result1, result2}
 }
 
+func (fake *FakeServiceRepoClient) ResumeServiceWithResponse(arg1 context.Context, arg2 client.ServiceIdParam, arg3 ...client.RequestEditorFn) (*client.ResumeServiceResponse, error) {
+	var arg3Copy []client.RequestEditorFn
+	if arg3 != nil {
+		arg3Copy = make([]client.RequestEditorFn, len(arg3))
+		copy(arg3Copy, arg3)
+	}
+	fake.resumeServiceWithResponseMutex.Lock()
+	ret, specificReturn := fake.resumeServiceWithResponseReturnsOnCall[len(fake.resumeServiceWithResponseArgsForCall)]
+	fake.resumeServiceWithResponseArgsForCall = append(fake.resumeServiceWithResponseArgsForCall, FakeServiceRepoClientResumeServiceWithResponseArgs{arg1, arg2, arg3Copy})
+	stub := fake.ResumeServiceWithResponseStub
+	fakeReturns := fake.resumeServiceWithResponseReturns
+	fake.recordInvocation("ResumeServiceWithResponse", []interface{}{arg1, arg2, arg3Copy})
+	fake.resumeServiceWithResponseMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3...)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeServiceRepoClient) ResumeServiceWithResponseCallCount() int {
+	fake.resumeServiceWithResponseMutex.RLock()
+	defer fake.resumeServiceWithResponseMutex.RUnlock()
+	return len(fake.resumeServiceWithResponseArgsForCall)
+}
+
+func (fake *FakeServiceRepoClient) ResumeServiceWithResponseCalls(stub func(context.Context, client.ServiceIdParam, ...client.RequestEditorFn) (*client.ResumeServiceResponse, error)) {
+	fake.resumeServiceWithResponseMutex.Lock()
+	defer fake.resumeServiceWithResponseMutex.Unlock()
+	fake.ResumeServiceWithResponseStub = stub
+}
+
+func (fake *FakeServiceRepoClient) ResumeServiceWithResponseArgsForCall(i int) (context.Context, client.ServiceIdParam, []client.RequestEditorFn) {
+	fake.resumeServiceWithResponseMutex.RLock()
+	defer fake.resumeServiceWithResponseMutex.RUnlock()
+	argsForCall := fake.resumeServiceWithResponseArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeServiceRepoClient) ResumeServiceWithResponseArgs() []FakeServiceRepoClientResumeServiceWithResponseArgs {
+	fake.resumeServiceWithResponseMutex.RLock()
+	defer fake.resumeServiceWithResponseMutex.RUnlock()
+	args := make([]FakeServiceRepoClientResumeServiceWithResponseArgs, len(fake.resumeServiceWithResponseArgsForCall))
+	copy(args, fake.resumeServiceWithResponseArgsForCall)
+	return args
+}
+
+func (fake *FakeServiceRepoClient) ResumeServiceWithResponseReturns(result1 *client.ResumeServiceResponse, result2 error) {
+	fake.resumeServiceWithResponseMutex.Lock()
+	defer fake.resumeServiceWithResponseMutex.Unlock()
+	fake.ResumeServiceWithResponseStub = nil
+	fake.resumeServiceWithResponseReturns = struct {
+		result1 *client.ResumeServiceResponse
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeServiceRepoClient) ResumeServiceWithResponseReturnsOnCall(i int, result1 *client.ResumeServiceResponse, result2 error) {
+	fake.resumeServiceWithResponseMutex.Lock()
+	defer fake.resumeServiceWithResponseMutex.Unlock()
+	fake.ResumeServiceWithResponseStub = nil
+	if fake.resumeServiceWithResponseReturnsOnCall == nil {
+		fake.resumeServiceWithResponseReturnsOnCall = make(map[int]struct {
+			result1 *client.ResumeServiceResponse
+			result2 error
+		})
+	}
+	fake.resumeServiceWithResponseReturnsOnCall[i] = struct {
+		result1 *client.ResumeServiceResponse
+		result2 error
+	}{result1, result2}
+}
+
 func (fake *FakeServiceRepoClient) RetrieveServiceWithResponse(arg1 context.Context, arg2 string, arg3 ...client.RequestEditorFn) (*client.RetrieveServiceResponse, error) {
 	var arg3Copy []client.RequestEditorFn
 	if arg3 != nil {
@@ -683,6 +794,81 @@ func (fake *FakeServiceRepoClient) RunCronJobWithResponseReturnsOnCall(i int, re
 	}
 	fake.runCronJobWithResponseReturnsOnCall[i] = struct {
 		result1 *client.RunCronJobResponse
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeServiceRepoClient) SuspendServiceWithResponse(arg1 context.Context, arg2 client.ServiceIdParam, arg3 ...client.RequestEditorFn) (*client.SuspendServiceResponse, error) {
+	var arg3Copy []client.RequestEditorFn
+	if arg3 != nil {
+		arg3Copy = make([]client.RequestEditorFn, len(arg3))
+		copy(arg3Copy, arg3)
+	}
+	fake.suspendServiceWithResponseMutex.Lock()
+	ret, specificReturn := fake.suspendServiceWithResponseReturnsOnCall[len(fake.suspendServiceWithResponseArgsForCall)]
+	fake.suspendServiceWithResponseArgsForCall = append(fake.suspendServiceWithResponseArgsForCall, FakeServiceRepoClientSuspendServiceWithResponseArgs{arg1, arg2, arg3Copy})
+	stub := fake.SuspendServiceWithResponseStub
+	fakeReturns := fake.suspendServiceWithResponseReturns
+	fake.recordInvocation("SuspendServiceWithResponse", []interface{}{arg1, arg2, arg3Copy})
+	fake.suspendServiceWithResponseMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3...)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeServiceRepoClient) SuspendServiceWithResponseCallCount() int {
+	fake.suspendServiceWithResponseMutex.RLock()
+	defer fake.suspendServiceWithResponseMutex.RUnlock()
+	return len(fake.suspendServiceWithResponseArgsForCall)
+}
+
+func (fake *FakeServiceRepoClient) SuspendServiceWithResponseCalls(stub func(context.Context, client.ServiceIdParam, ...client.RequestEditorFn) (*client.SuspendServiceResponse, error)) {
+	fake.suspendServiceWithResponseMutex.Lock()
+	defer fake.suspendServiceWithResponseMutex.Unlock()
+	fake.SuspendServiceWithResponseStub = stub
+}
+
+func (fake *FakeServiceRepoClient) SuspendServiceWithResponseArgsForCall(i int) (context.Context, client.ServiceIdParam, []client.RequestEditorFn) {
+	fake.suspendServiceWithResponseMutex.RLock()
+	defer fake.suspendServiceWithResponseMutex.RUnlock()
+	argsForCall := fake.suspendServiceWithResponseArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeServiceRepoClient) SuspendServiceWithResponseArgs() []FakeServiceRepoClientSuspendServiceWithResponseArgs {
+	fake.suspendServiceWithResponseMutex.RLock()
+	defer fake.suspendServiceWithResponseMutex.RUnlock()
+	args := make([]FakeServiceRepoClientSuspendServiceWithResponseArgs, len(fake.suspendServiceWithResponseArgsForCall))
+	copy(args, fake.suspendServiceWithResponseArgsForCall)
+	return args
+}
+
+func (fake *FakeServiceRepoClient) SuspendServiceWithResponseReturns(result1 *client.SuspendServiceResponse, result2 error) {
+	fake.suspendServiceWithResponseMutex.Lock()
+	defer fake.suspendServiceWithResponseMutex.Unlock()
+	fake.SuspendServiceWithResponseStub = nil
+	fake.suspendServiceWithResponseReturns = struct {
+		result1 *client.SuspendServiceResponse
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeServiceRepoClient) SuspendServiceWithResponseReturnsOnCall(i int, result1 *client.SuspendServiceResponse, result2 error) {
+	fake.suspendServiceWithResponseMutex.Lock()
+	defer fake.suspendServiceWithResponseMutex.Unlock()
+	fake.SuspendServiceWithResponseStub = nil
+	if fake.suspendServiceWithResponseReturnsOnCall == nil {
+		fake.suspendServiceWithResponseReturnsOnCall = make(map[int]struct {
+			result1 *client.SuspendServiceResponse
+			result2 error
+		})
+	}
+	fake.suspendServiceWithResponseReturnsOnCall[i] = struct {
+		result1 *client.SuspendServiceResponse
 		result2 error
 	}{result1, result2}
 }

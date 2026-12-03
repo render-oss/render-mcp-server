@@ -3,6 +3,9 @@ package service
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/render-oss/render-mcp-server/pkg/client"
@@ -23,6 +26,8 @@ type serviceRepoClient interface {
 	RunCronJobWithResponse(ctx context.Context, cronJobId client.CronJobIdParam, reqEditors ...client.RequestEditorFn) (*client.RunCronJobResponse, error)
 	CancelCronJobRunWithResponse(ctx context.Context, cronJobId client.CronJobIdParam, reqEditors ...client.RequestEditorFn) (*client.CancelCronJobRunResponse, error)
 	ListEventsWithResponse(ctx context.Context, serviceId client.ServiceIdParam, params *client.ListEventsParams, reqEditors ...client.RequestEditorFn) (*client.ListEventsResponse, error)
+	SuspendServiceWithResponse(ctx context.Context, serviceId client.ServiceIdParam, reqEditors ...client.RequestEditorFn) (*client.SuspendServiceResponse, error)
+	ResumeServiceWithResponse(ctx context.Context, serviceId client.ServiceIdParam, reqEditors ...client.RequestEditorFn) (*client.ResumeServiceResponse, error)
 }
 
 type Repo struct {
@@ -318,8 +323,9 @@ func (s *Repo) getCronJob(ctx context.Context, serviceId string) (*client.Servic
 			"to cron jobs; use trigger_deploy to redeploy other service types", serviceId, service.Type)
 	}
 	if service.Suspended == client.ServiceSuspendedSuspended {
-		return nil, fmt.Errorf("cron job %s is suspended and cannot run. It must be resumed "+
-			"in the Render Dashboard first", serviceId)
+		return nil, fmt.Errorf("cron job %s is suspended and cannot run. Resume it first: "+
+			"with resume_service if this server offers that tool, otherwise in the Render "+
+			"Dashboard", serviceId)
 	}
 	return service, nil
 }
@@ -401,4 +407,258 @@ func (s *Repo) cronJobRunEvents(ctx context.Context, serviceId string) ([]cronJo
 		}
 	}
 	return events, nil
+}
+
+// Outcomes reported in SuspensionResult.Status.
+const (
+	SuspensionStatusSuspended        = "suspended"
+	SuspensionStatusAlreadySuspended = "already_suspended"
+	SuspensionStatusResumeStarted    = "resume_started"
+	SuspensionStatusNotSuspended     = "not_suspended"
+)
+
+// SuspensionResult is what SuspendService and ResumeService report back.
+type SuspensionResult struct {
+	ServiceId string             `json:"serviceId"`
+	Name      string             `json:"name"`
+	Type      client.ServiceType `json:"type"`
+	Status    string             `json:"status"`
+	// Suspenders lists who holds an existing suspension. It is set only when
+	// the service was already suspended.
+	Suspenders []client.SuspenderType `json:"suspenders,omitempty"`
+	Message    string                 `json:"message"`
+}
+
+func newSuspensionResult(service *client.Service, status, message string) *SuspensionResult {
+	return &SuspensionResult{
+		ServiceId: service.Id,
+		Name:      service.Name,
+		Type:      service.Type,
+		Status:    status,
+		Message:   message,
+	}
+}
+
+// SuspendService suspends a service on behalf of the user. The API accepts
+// every service type: web services, private services, background workers,
+// static sites, and cron jobs.
+//
+// A service that is already suspended is reported as such and not written to.
+// That includes one Render suspended (for billing, say): the API would accept
+// the call and add a user suspension on top, which would keep the service down
+// after Render lifts its own. Asking to suspend a service that is already down
+// is not a request for that.
+func (s *Repo) SuspendService(ctx context.Context, serviceId string) (*SuspensionResult, error) {
+	if err := rejectDatastoreID(serviceId); err != nil {
+		return nil, err
+	}
+	service, err := s.getOwnedService(ctx, serviceId)
+	if err != nil {
+		return nil, err
+	}
+
+	if service.Suspended == client.ServiceSuspendedSuspended {
+		return alreadySuspendedResult(service, "The service was already suspended"), nil
+	}
+
+	resp, err := s.client.SuspendServiceWithResponse(ctx, client.ServiceIdParam(serviceId))
+	if err != nil {
+		return nil, err
+	}
+	if err := client.ErrorFromResponse(ctx, resp); err != nil {
+		return nil, err
+	}
+	if resp.StatusCode() == http.StatusOK {
+		return s.confirmUserSuspension(ctx, serviceId)
+	}
+
+	return newSuspensionResult(service, SuspensionStatusSuspended,
+		"The service is suspended and no longer runs or serves traffic. The service, its "+
+			"settings, environment variables, and disk are kept. Call "+
+			"resume_service to bring it back."), nil
+}
+
+// confirmUserSuspension handles a 200 from the suspend endpoint. The API sends
+// 200 instead of 202 in one case only: a user is already one of the service's
+// suspenders, so it changes nothing. The lookup before the call showed the
+// service running, so someone suspended it in between. Read the service again
+// to confirm that rather than assume it.
+func (s *Repo) confirmUserSuspension(ctx context.Context, serviceId string) (*SuspensionResult, error) {
+	const answered = "Render answered the suspend request with 200, which it sends only when a " +
+		"user has already suspended the service, and changed nothing."
+
+	service, err := s.getOwnedService(ctx, serviceId)
+	if err != nil {
+		return nil, fmt.Errorf("%s Reading the service again to confirm failed: %w. Call "+
+			"get_service to check whether it is suspended", answered, err)
+	}
+	if service.Suspended != client.ServiceSuspendedSuspended ||
+		!slices.Contains(service.Suspenders, client.SuspenderTypeUser) {
+		return nil, fmt.Errorf("%s But the service now reports suspended=%s with suspenders %v, "+
+			"so the suspension could not be confirmed. Call get_service, and if the service "+
+			"is still running, call suspend_service again", answered, service.Suspended,
+			service.Suspenders)
+	}
+	return alreadySuspendedResult(service,
+		"A user suspended the service while this request was in progress"), nil
+}
+
+// alreadySuspendedResult reports a service that was suspended before this
+// call, with who suspended it. lead says how that was found out.
+func alreadySuspendedResult(service *client.Service, lead string) *SuspensionResult {
+	// Promise resume_service only when it would be let through.
+	next := "Call resume_service to bring it back."
+	if resumeBlocked(service) != nil {
+		next = "resume_service cannot bring it back as things stand."
+	}
+	result := newSuspensionResult(service, SuspensionStatusAlreadySuspended,
+		lead+", so nothing was changed. "+explainSuspenders(service.Suspenders)+" "+next)
+	result.Suspenders = service.Suspenders
+	return result
+}
+
+// ResumeService resumes a service that a user suspended.
+//
+// The API resumes a service only when a user is one of its suspenders, and
+// answers anything else, including a service that is not suspended, with an
+// opaque 400. So ResumeService reads the suspension first: a service that is
+// not suspended is reported as such, and one that a resume would not bring
+// back is refused with the reason.
+func (s *Repo) ResumeService(ctx context.Context, serviceId string) (*SuspensionResult, error) {
+	if err := rejectDatastoreID(serviceId); err != nil {
+		return nil, err
+	}
+	service, err := s.getOwnedService(ctx, serviceId)
+	if err != nil {
+		return nil, err
+	}
+
+	if service.Suspended != client.ServiceSuspendedSuspended {
+		return newSuspensionResult(service, SuspensionStatusNotSuspended,
+			"The service is not suspended, so there was nothing to resume and nothing was "+
+				"changed. If it is not working, check list_deploys and list_logs."), nil
+	}
+	if err := resumeBlocked(service); err != nil {
+		return nil, err
+	}
+
+	resp, err := s.client.ResumeServiceWithResponse(ctx, client.ServiceIdParam(serviceId))
+	if err != nil {
+		return nil, err
+	}
+	if err := client.ErrorFromResponse(ctx, resp); err != nil {
+		return nil, err
+	}
+
+	return newSuspensionResult(service, SuspensionStatusResumeStarted,
+		"Render accepted the resume. Most services come back through a new deploy, which "+
+			"for a service built from a Git repo builds the latest commit on its branch: "+
+			"follow it with list_deploys, and the service is back once that deploy is live. "+
+			"A service on the free plan resumes without a new deploy. In both cases "+
+			"get_service reports suspended as not_suspended once the resume has taken "+
+			"effect."), nil
+}
+
+// rejectDatastoreID turns down Postgres and Key Value IDs before the service
+// lookup, which would answer them with a bare 404.
+func rejectDatastoreID(id string) error {
+	var kind string
+	switch {
+	case strings.HasPrefix(id, "dpg-"):
+		kind = "a Postgres database"
+	case strings.HasPrefix(id, "red-"):
+		kind = "a Key Value instance"
+	default:
+		return nil
+	}
+	return fmt.Errorf("%s is %s, not a service. suspend_service and resume_service work on "+
+		"web services, private services, background workers, static sites, and cron jobs. "+
+		"This server has no tool to suspend or resume a datastore; the user can do that in "+
+		"the Render Dashboard", id, kind)
+}
+
+// getOwnedService fetches a service and checks that it belongs to the
+// session's workspace.
+func (s *Repo) getOwnedService(ctx context.Context, serviceId string) (*client.Service, error) {
+	service, err := s.GetService(ctx, serviceId)
+	if err != nil {
+		return nil, err
+	}
+	if err := validate.WorkspaceMatches(ctx, service.OwnerId); err != nil {
+		return nil, err
+	}
+	return service, nil
+}
+
+// resumeBlocked returns an error when resuming a suspended service would not
+// bring it back, and nil when it would.
+//
+// A resume lifts a user's suspension, and with it stuck_crashlooping,
+// hipaa_enablement, and parent_service. It does not lift billing, admin, or
+// unknown: with one of those present the API accepts the call and the service
+// stays suspended, so that case is refused rather than reported as a success.
+// A suspender this code does not know is treated the same way, so a type the
+// API adds later is refused until someone decides how a resume handles it.
+func resumeBlocked(service *client.Service) error {
+	var held []client.SuspenderType
+	for _, suspender := range service.Suspenders {
+		switch suspender {
+		case client.SuspenderTypeUser, client.SuspenderTypeStuckCrashlooping,
+			client.SuspenderTypeHipaaEnablement, client.SuspenderTypeParentService:
+		default:
+			held = append(held, suspender)
+		}
+	}
+
+	if !slices.Contains(service.Suspenders, client.SuspenderTypeUser) {
+		return fmt.Errorf("service %s is suspended, but not by a user. resume_service only "+
+			"resumes a service that a user suspended, so nothing was changed. %s",
+			service.Id, explainSuspenders(service.Suspenders))
+	}
+	if len(held) > 0 {
+		return fmt.Errorf("service %s was suspended by a user and also by Render. "+
+			"resume_service would not bring it back while Render's suspension is in place, "+
+			"so nothing was changed. %s Once that is resolved, call resume_service again.",
+			service.Id, explainSuspenders(held))
+	}
+	return nil
+}
+
+// explainSuspenders says, for each suspender, why the service is suspended and
+// what lifts it.
+func explainSuspenders(suspenders []client.SuspenderType) string {
+	if len(suspenders) == 0 {
+		return "The API does not report who suspended it. Check the service in the Render Dashboard."
+	}
+
+	explanations := make([]string, 0, len(suspenders))
+	for _, suspender := range suspenders {
+		var explanation string
+		switch suspender {
+		case client.SuspenderTypeUser:
+			explanation = "a user suspended it."
+		case client.SuspenderTypeBilling:
+			explanation = "Render suspended it for a billing reason, such as an unpaid " +
+				"invoice or a usage limit. The user has to fix the workspace's billing in " +
+				"the Render Dashboard."
+		case client.SuspenderTypeAdmin:
+			explanation = "Render staff suspended it. The user has to contact Render support."
+		case client.SuspenderTypeParentService:
+			explanation = "it is a preview of another service that is suspended. Resume " +
+				"that service instead."
+		case client.SuspenderTypeStuckCrashlooping:
+			explanation = "Render suspended it because it kept crashing. Find the crash " +
+				"with list_logs, then the user can resume it from the Render Dashboard."
+		case client.SuspenderTypeHipaaEnablement:
+			explanation = "Render suspended it when HIPAA was enabled for the workspace. " +
+				"The user can resume it from the Render Dashboard."
+		case client.SuspenderTypeUnknown:
+			explanation = "the API does not say why. Check the service in the Render Dashboard."
+		default:
+			explanation = "this server does not know this kind of suspension. Check the " +
+				"service in the Render Dashboard."
+		}
+		explanations = append(explanations, fmt.Sprintf("%s: %s", suspender, explanation))
+	}
+	return "Suspended by " + strings.Join(explanations, " ")
 }

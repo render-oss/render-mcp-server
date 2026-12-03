@@ -56,6 +56,42 @@ func TestDurability21FeatureReachesFlowTools(t *testing.T) {
 	require.Contains(t, cancelDescription(), "paused")
 }
 
+// suspend_service takes a running service offline, so it and resume_service
+// stay unregistered until the feature is named.
+func TestServiceSuspendFeatureGatesTools(t *testing.T) {
+	registered := func() map[string]bool {
+		names := map[string]bool{}
+		for _, tool := range buildWorkspaceScopedTools(nil) {
+			names[tool.Tool.Name] = true
+		}
+		return names
+	}
+
+	for _, value := range []string{"", featureSoleWorkspace + "," + featureDurability21} {
+		t.Setenv(featuresEnabledEnv, value)
+		require.False(t, serviceOptions().SuspendResume, value)
+		names := registered()
+		require.NotContains(t, names, "suspend_service", value)
+		require.NotContains(t, names, "resume_service", value)
+	}
+
+	withoutFeature := registered()
+	t.Setenv(featuresEnabledEnv, featureServiceSuspend)
+	require.True(t, serviceOptions().SuspendResume)
+	withFeature := registered()
+	// The check that every scoped tool takes workspaceId runs with the feature
+	// off, so it never sees these two.
+	for _, tool := range buildWorkspaceScopedTools(nil) {
+		if name := tool.Tool.Name; name == "suspend_service" || name == "resume_service" {
+			require.Contains(t, tool.Tool.InputSchema.Properties, "workspaceId", name)
+			require.NotContains(t, tool.Tool.InputSchema.Required, "workspaceId", name)
+		}
+	}
+	require.Contains(t, withFeature, "suspend_service")
+	require.Contains(t, withFeature, "resume_service")
+	require.Len(t, withFeature, len(withoutFeature)+2, "the feature must add the two tools and nothing else")
+}
+
 func TestFeaturesRejectUnknownNames(t *testing.T) {
 	// Exercise the real server constructor in a child process because bad
 	// startup configuration must stop the process before it serves requests.
@@ -81,5 +117,5 @@ func TestFeaturesRejectUnknownNames(t *testing.T) {
 	require.Equal(t, "unknown feature", record["msg"])
 	require.Equal(t, featuresEnabledEnv, record["env"])
 	require.Equal(t, "typo", record["feature"])
-	require.Equal(t, []any{featureDurability21, featureSoleWorkspace}, record["known_features"])
+	require.Equal(t, []any{featureDurability21, featureServiceSuspend, featureSoleWorkspace}, record["known_features"])
 }

@@ -1000,6 +1000,212 @@ func TestListEventsToolRejectsForeignWorkspace(t *testing.T) {
 	require.Empty(t, renderAPI.eventQueries)
 }
 
+// Exercises suspend_service and resume_service over the real HTTP transport:
+// registration behind the feature, workspace scoping, and the order of the
+// ownership check and the write.
+func TestSuspendAndResumeServiceOverHTTP(t *testing.T) {
+	const (
+		workspaceID = "tea-owner"
+		serviceID   = "srv-123456"
+	)
+	service := func(suspended client.ServiceSuspended, suspenders ...client.SuspenderType) client.Service {
+		return client.Service{
+			Id: serviceID, Name: "storefront", OwnerId: workspaceID, Type: client.WebService,
+			Suspended: suspended, Suspenders: suspenders,
+		}
+	}
+	// newServer serves the service and counts the writes made against it.
+	newServer := func(t *testing.T, svc client.Service) (*server.StreamableHTTPServer, *atomic.Int32, *atomic.Int32) {
+		t.Helper()
+		var suspends, resumes atomic.Int32
+		mux := http.NewServeMux()
+		for _, id := range []string{workspaceID, "tea-intruder"} {
+			mux.HandleFunc("GET /v1/owners/"+id, jsonReply(t, http.StatusOK, client.Owner{
+				Id: id, Name: "Workspace", Type: client.OwnerTypeTeam,
+			}))
+		}
+		mux.HandleFunc("GET /v1/services/"+serviceID, jsonReply(t, http.StatusOK, svc))
+		mux.HandleFunc("POST /v1/services/"+serviceID+"/suspend", func(w http.ResponseWriter, _ *http.Request) {
+			suspends.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+		})
+		mux.HandleFunc("POST /v1/services/"+serviceID+"/resume", func(w http.ResponseWriter, _ *http.Request) {
+			resumes.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+		})
+		return newHTTPTransportWithAPIMux(t, mux), &suspends, &resumes
+	}
+
+	t.Run("the tools are not served unless the feature is enabled", func(t *testing.T) {
+		t.Setenv(featuresEnabledEnv, "")
+		httpTransport, suspends, resumes := newServer(t, service(client.ServiceSuspendedNotSuspended))
+		sessionID := initializeHTTPSession(t, httpTransport)
+
+		rec := postMCP(t, httpTransport, sessionID, string(mcp.MethodToolsList), mcp.PaginatedParams{})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Contains(t, rec.Body.String(), `"get_service"`)
+		require.NotContains(t, rec.Body.String(), "suspend_service")
+		require.NotContains(t, rec.Body.String(), "resume_service")
+
+		for _, name := range []string{"suspend_service", "resume_service"} {
+			rec := postMCP(t, httpTransport, sessionID, string(mcp.MethodToolsCall), mcp.CallToolParams{
+				Name:      name,
+				Arguments: map[string]any{"serviceId": serviceID, "workspaceId": workspaceID},
+			})
+			var response struct {
+				Result *mcp.CallToolResult
+				Error  *mcp.JSONRPCErrorDetails
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+			require.NotNil(t, response.Error, name)
+			require.Nil(t, response.Result, name)
+		}
+		require.Zero(t, suspends.Load())
+		require.Zero(t, resumes.Load())
+	})
+
+	t.Run("suspend then resume", func(t *testing.T) {
+		t.Setenv(featuresEnabledEnv, featureServiceSuspend)
+		args := map[string]any{"serviceId": serviceID, "workspaceId": workspaceID}
+
+		httpTransport, suspends, resumes := newServer(t, service(client.ServiceSuspendedNotSuspended))
+		sessionID := initializeHTTPSession(t, httpTransport)
+
+		rec := postMCP(t, httpTransport, sessionID, string(mcp.MethodToolsList), mcp.PaginatedParams{})
+		require.Contains(t, rec.Body.String(), `"suspend_service"`)
+		require.Contains(t, rec.Body.String(), `"resume_service"`)
+
+		result := callHTTPTool(t, httpTransport, sessionID, "suspend_service", args)
+		require.False(t, result.IsError, "%+v", result.Content)
+		require.JSONEq(t, `"suspended"`, statusOf(t, result))
+		require.EqualValues(t, 1, suspends.Load())
+
+		// A running service has nothing to resume, and the API is not asked.
+		result = callHTTPTool(t, httpTransport, sessionID, "resume_service", args)
+		require.False(t, result.IsError, "%+v", result.Content)
+		require.JSONEq(t, `"not_suspended"`, statusOf(t, result))
+		require.Zero(t, resumes.Load())
+
+		httpTransport, suspends, resumes = newServer(t,
+			service(client.ServiceSuspendedSuspended, client.SuspenderTypeUser))
+		sessionID = initializeHTTPSession(t, httpTransport)
+
+		result = callHTTPTool(t, httpTransport, sessionID, "resume_service", args)
+		require.False(t, result.IsError, "%+v", result.Content)
+		require.JSONEq(t, `"resume_started"`, statusOf(t, result))
+		require.EqualValues(t, 1, resumes.Load())
+
+		// A suspended service is not suspended a second time.
+		result = callHTTPTool(t, httpTransport, sessionID, "suspend_service", args)
+		require.False(t, result.IsError, "%+v", result.Content)
+		require.JSONEq(t, `"already_suspended"`, statusOf(t, result))
+		require.Zero(t, suspends.Load())
+	})
+
+	t.Run("a service in another workspace is not written to", func(t *testing.T) {
+		t.Setenv(featuresEnabledEnv, featureServiceSuspend)
+		args := map[string]any{"serviceId": serviceID, "workspaceId": "tea-intruder"}
+
+		for name, svc := range map[string]client.Service{
+			"suspend_service": service(client.ServiceSuspendedNotSuspended),
+			"resume_service":  service(client.ServiceSuspendedSuspended, client.SuspenderTypeUser),
+		} {
+			httpTransport, suspends, resumes := newServer(t, svc)
+			sessionID := initializeHTTPSession(t, httpTransport)
+
+			result := callHTTPTool(t, httpTransport, sessionID, name, args)
+
+			require.True(t, result.IsError, name)
+			text := toolResultText(t, result)
+			assert.Contains(t, text, "belongs to workspace "+workspaceID, name)
+			assert.Contains(t, text, "targets workspace tea-intruder", name)
+			require.Zero(t, suspends.Load(), name)
+			require.Zero(t, resumes.Load(), name)
+		}
+	})
+
+	t.Run("billing suspension is explained, not resumed", func(t *testing.T) {
+		t.Setenv(featuresEnabledEnv, featureServiceSuspend)
+		httpTransport, _, resumes := newServer(t,
+			service(client.ServiceSuspendedSuspended, client.SuspenderTypeBilling))
+		sessionID := initializeHTTPSession(t, httpTransport)
+
+		result := callHTTPTool(t, httpTransport, sessionID, "resume_service",
+			map[string]any{"serviceId": serviceID, "workspaceId": workspaceID})
+
+		require.True(t, result.IsError)
+		assert.Contains(t, toolResultText(t, result), "billing")
+		require.Zero(t, resumes.Load())
+	})
+
+	t.Run("blank, padded, and datastore serviceIds work with workspaceId", func(t *testing.T) {
+		t.Setenv(featuresEnabledEnv, featureServiceSuspend)
+		httpTransport, suspends, resumes := newServer(t, service(client.ServiceSuspendedNotSuspended))
+		sessionID := initializeHTTPSession(t, httpTransport)
+
+		for _, blank := range []string{"", "   "} {
+			result := callHTTPTool(t, httpTransport, sessionID, "suspend_service",
+				map[string]any{"serviceId": blank, "workspaceId": workspaceID})
+			require.True(t, result.IsError, "%q", blank)
+			assert.Contains(t, toolResultText(t, result), "serviceId is empty")
+		}
+		for id, kind := range map[string]string{
+			"dpg-123456": "Postgres database",
+			"red-123456": "Key Value instance",
+		} {
+			result := callHTTPTool(t, httpTransport, sessionID, "suspend_service",
+				map[string]any{"serviceId": id, "workspaceId": workspaceID})
+			require.True(t, result.IsError, id)
+			assert.Contains(t, toolResultText(t, result), kind)
+		}
+		require.Zero(t, suspends.Load())
+		require.Zero(t, resumes.Load())
+
+		result := callHTTPTool(t, httpTransport, sessionID, "suspend_service",
+			map[string]any{"serviceId": " " + serviceID + "\n", "workspaceId": workspaceID})
+		require.False(t, result.IsError, "%+v", result.Content)
+		require.JSONEq(t, `"suspended"`, statusOf(t, result))
+		require.EqualValues(t, 1, suspends.Load())
+	})
+
+	t.Run("requires a workspace and enforces session workspace ownership", func(t *testing.T) {
+		t.Setenv(featuresEnabledEnv, featureServiceSuspend)
+		httpTransport, suspends, _ := newServer(t, service(client.ServiceSuspendedNotSuspended))
+		sessionID := initializeHTTPSession(t, httpTransport)
+
+		// Neither workspaceId nor a selected session workspace -> ErrNoWorkspace.
+		result := callHTTPTool(t, httpTransport, sessionID, "suspend_service",
+			map[string]any{"serviceId": serviceID})
+		require.True(t, result.IsError)
+		assert.Contains(t, toolResultText(t, result), config.ErrNoWorkspace.Error())
+		require.Zero(t, suspends.Load())
+
+		// Selecting another workspace in the session exercises the repo-level
+		// ownership check because workspaceId is omitted.
+		selection := callHTTPTool(t, httpTransport, sessionID, "select_workspace",
+			map[string]any{"ownerID": "tea-intruder"})
+		require.False(t, selection.IsError, "%+v", selection.Content)
+
+		result = callHTTPTool(t, httpTransport, sessionID, "suspend_service",
+			map[string]any{"serviceId": serviceID})
+		require.True(t, result.IsError)
+		text := toolResultText(t, result)
+		assert.Contains(t, text, "belongs to workspace "+workspaceID)
+		assert.Contains(t, text, "targets workspace tea-intruder")
+		require.Zero(t, suspends.Load())
+	})
+}
+
+// statusOf returns the JSON-encoded status field of a suspension tool result.
+func statusOf(t *testing.T, result mcp.CallToolResult) string {
+	t.Helper()
+	var body struct {
+		Status json.RawMessage `json:"status"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &body))
+	return string(body.Status)
+}
+
 // Exercises list_projects over the real HTTP transport, covering tool
 // registration and that the workspaceId argument scopes the API request.
 func TestListProjectsToolOverHTTP(t *testing.T) {

@@ -187,6 +187,12 @@ it can access exactly one, without saving it to the session.
 - **cancel_cron_job_run** - Cancel the in-progress run of a cron job. The schedule is unaffected.
   - `serviceId`: The ID of the cron job (string, required)
 
+- **suspend_service** - Suspend a service: take it offline without deleting it. Works on web services, private services, background workers, static sites, and cron jobs. The service, its settings, environment variables, and disk are kept, and `resume_service` brings it back. Suspending cancels an in-progress deploy or cron job run and suspends the service's pull request previews. It does not suspend a Postgres database or Key Value instance the service uses. If the service is already suspended, nothing is changed and the result has status `already_suspended` and lists who suspended it. Only available when the server runs with `FEATURES_ENABLED=service-suspend`.
+  - `serviceId`: The ID of the service to suspend (string, required)
+
+- **resume_service** - Resume a service that a user suspended. Most services come back through a new deploy, which for a service built from a Git repo builds the latest commit on its branch; follow it with `list_deploys`. A service on the free plan resumes without a new deploy. If the service is not suspended, nothing is changed and the result has status `not_suspended`. A service that Render suspended (`suspenders` in `get_service` contains `billing`, `admin`, `unknown`, or a value this tool does not recognize) cannot be resumed with this tool: it changes nothing and returns an error that says what to do, such as fixing the workspace's billing in the Render Dashboard. Only available when the server runs with `FEATURES_ENABLED=service-suspend`.
+  - `serviceId`: The ID of the service to resume (string, required)
+
 - **update_environment_variables** - Update all environment variables for a service
   - `serviceId`: The ID of the service to update (string, required)
   - `envVars`: Complete list of environment variables (array, required)

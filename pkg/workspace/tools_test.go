@@ -3,6 +3,7 @@ package workspace_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"testing"
@@ -779,6 +780,107 @@ func TestScopeToolsRejectsMissingMetricsResources(t *testing.T) {
 			assert.Equal(t, tt.expectedResourceCalls, ownerClient.totalResourceCalls())
 		})
 	}
+}
+
+func TestScopeToolsSkipsServiceLookupForBlankAndDatastoreIDs(t *testing.T) {
+	const workspaceID = "tea-valid"
+
+	for _, serviceID := range []string{"", "   ", "dpg-123456", "red-123456", " dpg-654321 "} {
+		t.Run(fmt.Sprintf("%q", serviceID), func(t *testing.T) {
+			ownerClient := &fakeOwnerClient{
+				owners: map[string]*client.Owner{
+					workspaceID: {Id: workspaceID, Name: "Valid workspace"},
+				},
+			}
+			handlerCalled := false
+			scopedTool := scopedTestTool(
+				ownerClient,
+				"suspend_service",
+				func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					handlerCalled = true
+					return mcp.NewToolResultText("ok"), nil
+				},
+			)
+			result, err := scopedTool.Handler(
+				contextWithHTTPSession(t, session.NewInMemoryStore(), "session-a"),
+				toolRequest(map[string]interface{}{
+					"workspaceId": workspaceID,
+					"serviceId":   serviceID,
+				}),
+			)
+
+			require.NoError(t, err)
+			require.False(t, result.IsError, "%+v", result.Content)
+			assert.True(t, handlerCalled)
+			assert.Equal(t, 0, ownerClient.totalResourceCalls(), "blank and datastore IDs must not hit the service lookup")
+			assert.Equal(t, 1, ownerClient.totalCalls(), "workspace access must still be checked via owner lookup")
+		})
+	}
+}
+
+func TestScopeToolsTrimsServiceIDForWorkspaceCheck(t *testing.T) {
+	const (
+		selectedWorkspaceID = "tea-selected"
+		otherWorkspaceID    = "tea-other"
+	)
+
+	ownerClient := &fakeOwnerClient{
+		owners: map[string]*client.Owner{
+			selectedWorkspaceID: {Id: selectedWorkspaceID, Name: "Selected workspace"},
+		},
+		services: map[string]*client.Service{
+			"srv-mine":  {Id: "srv-mine", OwnerId: selectedWorkspaceID},
+			"srv-other": {Id: "srv-other", OwnerId: otherWorkspaceID},
+		},
+	}
+
+	t.Run("matching workspace avoids fallback owner lookup", func(t *testing.T) {
+		handlerCalled := false
+		scopedTool := scopedTestTool(
+			ownerClient,
+			"suspend_service",
+			func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				handlerCalled = true
+				return mcp.NewToolResultText("ok"), nil
+			},
+		)
+		result, err := scopedTool.Handler(
+			contextWithHTTPSession(t, session.NewInMemoryStore(), "session-a"),
+			toolRequest(map[string]interface{}{
+				"workspaceId": selectedWorkspaceID,
+				"serviceId":   " srv-mine\n",
+			}),
+		)
+
+		require.NoError(t, err)
+		require.False(t, result.IsError, "%+v", result.Content)
+		assert.True(t, handlerCalled)
+		assert.Zero(t, ownerClient.totalCalls())
+	})
+
+	t.Run("foreign workspace is rejected before calling tool", func(t *testing.T) {
+		handlerCalled := false
+		scopedTool := scopedTestTool(
+			ownerClient,
+			"suspend_service",
+			func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				handlerCalled = true
+				return mcp.NewToolResultText("ok"), nil
+			},
+		)
+		result, err := scopedTool.Handler(
+			contextWithHTTPSession(t, session.NewInMemoryStore(), "session-a"),
+			toolRequest(map[string]interface{}{
+				"workspaceId": selectedWorkspaceID,
+				"serviceId":   " srv-other ",
+			}),
+		)
+
+		require.NoError(t, err)
+		require.True(t, result.IsError)
+		assert.False(t, handlerCalled)
+		assert.Contains(t, result.Content[0].(mcp.TextContent).Text, otherWorkspaceID)
+	})
 }
 
 func contextWithHTTPSession(t *testing.T, store session.Store, sessionID string) context.Context {

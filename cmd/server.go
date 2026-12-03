@@ -254,7 +254,7 @@ func newStdioServer(apiClient *client.ClientWithResponses) (*server.MCPServer, *
 func buildWorkspaceScopedTools(c *client.ClientWithResponses) []server.ServerTool {
 	var tools []server.ServerTool
 	tools = append(tools, project.Tools(c)...)
-	tools = append(tools, service.Tools(c)...)
+	tools = append(tools, service.Tools(c, serviceOptions())...)
 	tools = append(tools, deploy.Tools(c)...)
 	tools = append(tools, event.Tools(c)...)
 	tools = append(tools, postgres.Tools(c)...)

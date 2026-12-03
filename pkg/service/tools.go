@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -16,11 +17,17 @@ import (
 	"github.com/render-oss/render-mcp-server/pkg/validate"
 )
 
-func Tools(c *client.ClientWithResponses) []server.ServerTool {
+// Options selects optional service tools.
+type Options struct {
+	// SuspendResume registers suspend_service and resume_service.
+	SuspendResume bool
+}
+
+func Tools(c *client.ClientWithResponses, opts Options) []server.ServerTool {
 	serviceRepo := NewRepo(c)
 	deployRepo := deploy.NewRepo(c)
 
-	return []server.ServerTool{
+	tools := []server.ServerTool{
 		listServices(serviceRepo),
 		getService(serviceRepo),
 		createWebService(serviceRepo),
@@ -30,6 +37,10 @@ func Tools(c *client.ClientWithResponses) []server.ServerTool {
 		cancelCronJobRun(serviceRepo),
 		updateEnvVars(serviceRepo, deployRepo),
 	}
+	if opts.SuspendResume {
+		tools = append(tools, suspendService(serviceRepo), resumeService(serviceRepo))
+	}
+	return tools
 }
 
 func listServices(serviceRepo *Repo) server.ServerTool {
@@ -880,6 +891,112 @@ func cancelCronJobRun(serviceRepo *Repo) server.ServerTool {
 
 			return mcp.NewToolResultText(string(respJSON)), nil
 		},
+	}
+}
+
+func suspendService(serviceRepo *Repo) server.ServerTool {
+	return server.ServerTool{
+		Tool: mcp.NewTool("suspend_service",
+			mcp.WithDescription("Suspend a service: take it offline without deleting it. Works "+
+				"on web services, private services, background workers, static sites, and cron "+
+				"jobs. A suspended service stops running and stops serving traffic, a static "+
+				"site stops being served, and a cron job stops running on its schedule. "+
+				"Suspending also cancels a deploy or cron job run that is in progress.\n\n"+
+				"Suspending is reversible: the service, its settings, environment variables, "+
+				"and disk are kept, and resume_service brings it back. It does not delete "+
+				"anything, and it does not suspend a Postgres database or Key Value instance "+
+				"the service uses; those keep running. Pull request previews of the service are "+
+				"suspended with it.\n\n"+
+				"This causes downtime, so confirm with the user before suspending anything "+
+				"that could be in production use: for example a service with a custom domain, "+
+				"a name or environment that says production, or one you did not create in this "+
+				"conversation. Do not use it to restart a service or to stop one failing "+
+				"deploy.\n\n"+
+				"Safe to repeat: if the service is already suspended, the result has status "+
+				"already_suspended and says who suspended it."),
+			mcp.WithToolAnnotation(mcp.ToolAnnotation{
+				Title:           "Suspend service",
+				ReadOnlyHint:    pointers.From(false),
+				DestructiveHint: pointers.From(true),
+				IdempotentHint:  pointers.From(true),
+				OpenWorldHint:   pointers.From(true),
+			}),
+			mcp.WithString("serviceId",
+				mcp.Required(),
+				mcp.Description("The ID of the service to suspend (starts with srv- or crn-). "+
+					"Use list_services to find it. Postgres and Key Value IDs are not accepted."),
+			),
+		),
+		Handler: suspensionHandler(serviceRepo.SuspendService),
+	}
+}
+
+func resumeService(serviceRepo *Repo) server.ServerTool {
+	return server.ServerTool{
+		Tool: mcp.NewTool("resume_service",
+			mcp.WithDescription("Resume a service that a user suspended, with suspend_service or "+
+				"in the Render Dashboard. Most services come back through a new deploy, which "+
+				"for a service built from a Git repo builds the latest commit on its branch, "+
+				"so the code that comes back can be newer than what was running when it was "+
+				"suspended. Such a service is not serving again until that deploy is live: "+
+				"follow it with list_deploys. A service on the free plan resumes without a new "+
+				"deploy; get_service shows suspended as not_suspended once it is back. Pull "+
+				"request previews that were suspended with the service are resumed with it.\n\n"+
+				"This only works on a suspension a user made. get_service lists who suspended "+
+				"a service in suspenders. If Render suspended it for billing (suspenders "+
+				"contains billing), resume_service will not work: the user has to fix the "+
+				"workspace's billing in the Render Dashboard first. The same goes for admin, "+
+				"unknown, and any suspender this tool does not recognize. In those cases the "+
+				"tool changes nothing and returns an error that says what to do.\n\n"+
+				"Safe to repeat: if the service is not suspended, the result has status "+
+				"not_suspended and nothing is changed."),
+			mcp.WithToolAnnotation(mcp.ToolAnnotation{
+				Title:        "Resume service",
+				ReadOnlyHint: pointers.From(false),
+				// Resuming starts a deploy, which can ship a newer commit.
+				DestructiveHint: pointers.From(true),
+				IdempotentHint:  pointers.From(true),
+				OpenWorldHint:   pointers.From(true),
+			}),
+			mcp.WithString("serviceId",
+				mcp.Required(),
+				mcp.Description("The ID of the service to resume (starts with srv- or crn-). "+
+					"Use list_services to find it. Postgres and Key Value IDs are not accepted."),
+			),
+		),
+		Handler: suspensionHandler(serviceRepo.ResumeService),
+	}
+}
+
+// suspensionHandler is the handler shared by suspend_service and
+// resume_service, which differ only in the repo method they call.
+func suspensionHandler(
+	change func(ctx context.Context, serviceId string) (*SuspensionResult, error),
+) server.ToolHandlerFunc {
+	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		serviceId, err := validate.RequiredToolParam[string](request, "serviceId")
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		// A padded ID would slip past the datastore ID check and come back
+		// from the API as a bare 404.
+		serviceId = strings.TrimSpace(serviceId)
+		if serviceId == "" {
+			return mcp.NewToolResultError("serviceId is empty. Pass the ID of the service; " +
+				"list_services returns it"), nil
+		}
+
+		result, err := change(ctx, serviceId)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
+		respJSON, err := json.Marshal(result)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
+		return mcp.NewToolResultText(string(respJSON)), nil
 	}
 }
 

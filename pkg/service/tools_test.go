@@ -1197,7 +1197,7 @@ func TestCronJobToolsRejectBeforeCallingAPI(t *testing.T) {
 		wantText  string
 	}{
 		{name: "not a cron job", service: webService, workspace: testOwnerId, wantText: "not a cron job"},
-		{name: "suspended", service: suspended, workspace: testOwnerId, wantText: "suspended"},
+		{name: "suspended", service: suspended, workspace: testOwnerId, wantText: "resume_service"},
 		{name: "another workspace", service: cronJob(), workspace: "own-other"},
 	}
 
@@ -1245,4 +1245,512 @@ func TestCancelCronJobRunTool(t *testing.T) {
 		assert.True(t, result.IsError)
 		assert.Contains(t, text, "boom")
 	})
+}
+
+const testServiceId = "srv-123456"
+
+// newSuspensionTestClient returns a fake API that serves the given service and
+// accepts suspend and resume calls.
+func newSuspensionTestClient(service client.Service) (*fakes.FakeServiceRepoClient, *Repo) {
+	fakeClient := &fakes.FakeServiceRepoClient{}
+	fakeClient.RetrieveServiceWithResponseReturns(&client.RetrieveServiceResponse{
+		JSON200:      &service,
+		HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+	}, nil)
+	fakeClient.SuspendServiceWithResponseReturns(&client.SuspendServiceResponse{
+		HTTPResponse: &http.Response{StatusCode: http.StatusAccepted},
+	}, nil)
+	fakeClient.ResumeServiceWithResponseReturns(&client.ResumeServiceResponse{
+		HTTPResponse: &http.Response{StatusCode: http.StatusAccepted},
+	}, nil)
+	return fakeClient, NewRepo(fakeClient)
+}
+
+func runningService(serviceType client.ServiceType) client.Service {
+	return client.Service{
+		Id:         testServiceId,
+		Name:       "storefront",
+		OwnerId:    testOwnerId,
+		Type:       serviceType,
+		Suspended:  client.ServiceSuspendedNotSuspended,
+		Suspenders: []client.SuspenderType{},
+	}
+}
+
+func suspendedService(suspenders ...client.SuspenderType) client.Service {
+	service := runningService(client.WebService)
+	service.Suspended = client.ServiceSuspendedSuspended
+	service.Suspenders = suspenders
+	return service
+}
+
+func callSuspensionTool(t *testing.T, tool server.ServerTool, args map[string]any) (*mcp.CallToolResult, string) {
+	t.Helper()
+	return callCronJobTool(t, tool, testOwnerId, args)
+}
+
+func decodeSuspensionResult(t *testing.T, text string) SuspensionResult {
+	t.Helper()
+	var result SuspensionResult
+	require.NoError(t, json.Unmarshal([]byte(text), &result), text)
+	return result
+}
+
+func TestSuspendServiceTool(t *testing.T) {
+	// The API suspends every service type, so the tool must not turn any away.
+	for _, serviceType := range []client.ServiceType{
+		client.WebService, client.PrivateService, client.BackgroundWorker, client.StaticSite, client.CronJob,
+	} {
+		t.Run("suspends a running "+string(serviceType), func(t *testing.T) {
+			fakeClient, repo := newSuspensionTestClient(runningService(serviceType))
+
+			result, text := callSuspensionTool(t, suspendService(repo), map[string]any{"serviceId": testServiceId})
+
+			require.False(t, result.IsError, text)
+			got := decodeSuspensionResult(t, text)
+			assert.Equal(t, testServiceId, got.ServiceId)
+			assert.Equal(t, "storefront", got.Name)
+			assert.Equal(t, serviceType, got.Type)
+			assert.Equal(t, SuspensionStatusSuspended, got.Status)
+			assert.Contains(t, got.Message, "resume_service")
+			assert.NotContains(t, text, "suspenders")
+
+			require.Equal(t, 1, fakeClient.SuspendServiceWithResponseCallCount())
+			_, gotId, _ := fakeClient.SuspendServiceWithResponseArgsForCall(0)
+			assert.Equal(t, testServiceId, gotId)
+			assert.Equal(t, 0, fakeClient.ResumeServiceWithResponseCallCount())
+		})
+	}
+
+	// The API answers 200 rather than 202 when a user is already one of the
+	// suspenders, and changes nothing. The tool reads the service again to
+	// confirm that instead of assuming it.
+	confirmed := []struct {
+		name       string
+		suspenders []client.SuspenderType
+		wantText   []string
+	}{
+		{
+			name:       "by a user",
+			suspenders: []client.SuspenderType{client.SuspenderTypeUser},
+			wantText:   []string{"while this request was in progress", "nothing was changed", "Call resume_service"},
+		},
+		{
+			name:       "by a user and for billing",
+			suspenders: []client.SuspenderType{client.SuspenderTypeUser, client.SuspenderTypeBilling},
+			wantText:   []string{"while this request was in progress", "billing", "cannot bring it back"},
+		},
+	}
+	for _, tt := range confirmed {
+		t.Run("a 200 confirmed as a suspension "+tt.name+" is reported as already suspended", func(t *testing.T) {
+			fakeClient, repo := newSuspensionTestClient(runningService(client.WebService))
+			fakeClient.SuspendServiceWithResponseReturns(&client.SuspendServiceResponse{
+				HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+			}, nil)
+			after := suspendedService(tt.suspenders...)
+			fakeClient.RetrieveServiceWithResponseReturnsOnCall(1, &client.RetrieveServiceResponse{
+				JSON200:      &after,
+				HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+			}, nil)
+
+			result, text := callSuspensionTool(t, suspendService(repo), map[string]any{"serviceId": testServiceId})
+
+			require.False(t, result.IsError, text)
+			got := decodeSuspensionResult(t, text)
+			assert.Equal(t, SuspensionStatusAlreadySuspended, got.Status)
+			assert.ElementsMatch(t, tt.suspenders, got.Suspenders)
+			for _, want := range tt.wantText {
+				assert.Contains(t, got.Message, want)
+			}
+			assert.Equal(t, 2, fakeClient.RetrieveServiceWithResponseCallCount())
+			assert.Equal(t, 1, fakeClient.SuspendServiceWithResponseCallCount())
+		})
+	}
+
+	unconfirmed := []struct {
+		name     string
+		after    *client.RetrieveServiceResponse
+		wantText []string
+	}{
+		{
+			name: "the service still running",
+			after: &client.RetrieveServiceResponse{
+				JSON200:      pointers.From(runningService(client.WebService)),
+				HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+			},
+			wantText: []string{"could not be confirmed", "suspended=not_suspended", "suspend_service again"},
+		},
+		{
+			name: "a suspension not by a user",
+			after: &client.RetrieveServiceResponse{
+				JSON200:      pointers.From(suspendedService(client.SuspenderTypeBilling)),
+				HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+			},
+			wantText: []string{"could not be confirmed", "[billing]"},
+		},
+		{
+			name: "a failed lookup",
+			after: &client.RetrieveServiceResponse{
+				Body:         []byte(`{"message":"boom"}`),
+				HTTPResponse: &http.Response{StatusCode: http.StatusInternalServerError},
+			},
+			wantText: []string{"Reading the service again to confirm failed", "boom", "get_service"},
+		},
+	}
+	for _, tt := range unconfirmed {
+		t.Run("a 200 followed by "+tt.name+" is an error", func(t *testing.T) {
+			fakeClient, repo := newSuspensionTestClient(runningService(client.WebService))
+			fakeClient.SuspendServiceWithResponseReturns(&client.SuspendServiceResponse{
+				HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+			}, nil)
+			fakeClient.RetrieveServiceWithResponseReturnsOnCall(1, tt.after, nil)
+
+			result, text := callSuspensionTool(t, suspendService(repo), map[string]any{"serviceId": testServiceId})
+
+			require.True(t, result.IsError, text)
+			assert.Contains(t, text, "200")
+			for _, want := range tt.wantText {
+				assert.Contains(t, text, want)
+			}
+			assert.Equal(t, 2, fakeClient.RetrieveServiceWithResponseCallCount())
+		})
+	}
+
+	t.Run("a padded serviceId is trimmed", func(t *testing.T) {
+		fakeClient, repo := newSuspensionTestClient(runningService(client.WebService))
+
+		result, text := callSuspensionTool(t, suspendService(repo), map[string]any{"serviceId": " " + testServiceId + "\n"})
+
+		require.False(t, result.IsError, text)
+		_, lookedUp, _ := fakeClient.RetrieveServiceWithResponseArgsForCall(0)
+		assert.Equal(t, testServiceId, lookedUp)
+		_, suspended, _ := fakeClient.SuspendServiceWithResponseArgsForCall(0)
+		assert.Equal(t, testServiceId, suspended)
+	})
+
+	// The message may point at resume_service only when resume_service would
+	// go through.
+	const canResume, cannotResume = "Call resume_service to bring it back", "resume_service cannot bring it back"
+	alreadySuspended := []struct {
+		name       string
+		suspenders []client.SuspenderType
+		wantText   []string
+		notWant    string
+	}{
+		{
+			name:       "by a user",
+			suspenders: []client.SuspenderType{client.SuspenderTypeUser},
+			wantText:   []string{"nothing was changed", "a user suspended it", canResume},
+			notWant:    cannotResume,
+		},
+		{
+			name:       "by billing",
+			suspenders: []client.SuspenderType{client.SuspenderTypeBilling},
+			wantText:   []string{"nothing was changed", "billing", cannotResume},
+			notWant:    canResume,
+		},
+		{
+			name:       "by a user and billing",
+			suspenders: []client.SuspenderType{client.SuspenderTypeUser, client.SuspenderTypeBilling},
+			wantText:   []string{"a user suspended it", "billing", cannotResume},
+			notWant:    canResume,
+		},
+		{
+			name:       "by nobody the API names",
+			suspenders: []client.SuspenderType{},
+			wantText:   []string{"does not report who suspended it", cannotResume},
+			notWant:    canResume,
+		},
+	}
+	for _, tt := range alreadySuspended {
+		t.Run("reports a service already suspended "+tt.name+" without writing", func(t *testing.T) {
+			fakeClient, repo := newSuspensionTestClient(suspendedService(tt.suspenders...))
+
+			result, text := callSuspensionTool(t, suspendService(repo), map[string]any{"serviceId": testServiceId})
+
+			require.False(t, result.IsError, text)
+			got := decodeSuspensionResult(t, text)
+			assert.Equal(t, SuspensionStatusAlreadySuspended, got.Status)
+			assert.ElementsMatch(t, tt.suspenders, got.Suspenders)
+			for _, want := range tt.wantText {
+				assert.Contains(t, got.Message, want)
+			}
+			assert.NotContains(t, got.Message, tt.notWant)
+			assert.Equal(t, 0, fakeClient.SuspendServiceWithResponseCallCount())
+		})
+	}
+
+	t.Run("surfaces an API error", func(t *testing.T) {
+		fakeClient, repo := newSuspensionTestClient(runningService(client.WebService))
+		fakeClient.SuspendServiceWithResponseReturns(&client.SuspendServiceResponse{
+			Body:         []byte(`{"message":"boom"}`),
+			HTTPResponse: &http.Response{StatusCode: http.StatusInternalServerError},
+		}, nil)
+
+		result, text := callSuspensionTool(t, suspendService(repo), map[string]any{"serviceId": testServiceId})
+
+		assert.True(t, result.IsError)
+		assert.Contains(t, text, "boom")
+	})
+
+	t.Run("surfaces a failed request", func(t *testing.T) {
+		fakeClient, repo := newSuspensionTestClient(runningService(client.WebService))
+		fakeClient.SuspendServiceWithResponseReturns(nil, errors.New("connection reset"))
+
+		result, text := callSuspensionTool(t, suspendService(repo), map[string]any{"serviceId": testServiceId})
+
+		assert.True(t, result.IsError)
+		assert.Contains(t, text, "connection reset")
+	})
+}
+
+func TestResumeServiceTool(t *testing.T) {
+	// A resume also lifts these suspenders, so they must not block it.
+	resumable := [][]client.SuspenderType{
+		{client.SuspenderTypeUser},
+		{client.SuspenderTypeUser, client.SuspenderTypeParentService},
+		{client.SuspenderTypeUser, client.SuspenderTypeStuckCrashlooping, client.SuspenderTypeHipaaEnablement},
+	}
+	for _, suspenders := range resumable {
+		t.Run(fmt.Sprintf("resumes a service suspended by %v", suspenders), func(t *testing.T) {
+			fakeClient, repo := newSuspensionTestClient(suspendedService(suspenders...))
+
+			result, text := callSuspensionTool(t, resumeService(repo), map[string]any{"serviceId": testServiceId})
+
+			require.False(t, result.IsError, text)
+			got := decodeSuspensionResult(t, text)
+			assert.Equal(t, testServiceId, got.ServiceId)
+			assert.Equal(t, SuspensionStatusResumeStarted, got.Status)
+			assert.Contains(t, got.Message, "list_deploys")
+			// A free service resumes with no deploy to follow.
+			assert.Contains(t, got.Message, "free plan resumes without a new deploy")
+			assert.Contains(t, got.Message, "get_service")
+
+			require.Equal(t, 1, fakeClient.ResumeServiceWithResponseCallCount())
+			_, gotId, _ := fakeClient.ResumeServiceWithResponseArgsForCall(0)
+			assert.Equal(t, testServiceId, gotId)
+			assert.Equal(t, 0, fakeClient.SuspendServiceWithResponseCallCount())
+		})
+	}
+
+	t.Run("reports a service that is not suspended without writing", func(t *testing.T) {
+		// The API answers this case with a 400 that reads as a failure.
+		fakeClient, repo := newSuspensionTestClient(runningService(client.WebService))
+
+		result, text := callSuspensionTool(t, resumeService(repo), map[string]any{"serviceId": testServiceId})
+
+		require.False(t, result.IsError, text)
+		got := decodeSuspensionResult(t, text)
+		assert.Equal(t, SuspensionStatusNotSuspended, got.Status)
+		assert.Contains(t, got.Message, "nothing was changed")
+		assert.Equal(t, 0, fakeClient.ResumeServiceWithResponseCallCount())
+	})
+
+	refused := []struct {
+		name       string
+		suspenders []client.SuspenderType
+		wantText   []string
+	}{
+		{
+			name:       "billing",
+			suspenders: []client.SuspenderType{client.SuspenderTypeBilling},
+			wantText:   []string{"not by a user", "nothing was changed", "billing", "Render Dashboard"},
+		},
+		{
+			// The API accepts this resume and leaves the service suspended.
+			name:       "a user and billing",
+			suspenders: []client.SuspenderType{client.SuspenderTypeUser, client.SuspenderTypeBilling},
+			wantText:   []string{"would not bring it back", "billing", "call resume_service again"},
+		},
+		{
+			name:       "a user and Render staff",
+			suspenders: []client.SuspenderType{client.SuspenderTypeUser, client.SuspenderTypeAdmin},
+			wantText:   []string{"would not bring it back", "Render support"},
+		},
+		{
+			name:       "a user and an unknown suspender",
+			suspenders: []client.SuspenderType{client.SuspenderTypeUser, client.SuspenderTypeUnknown},
+			wantText:   []string{"would not bring it back", "does not say why"},
+		},
+		{
+			// A type the API adds later is refused until this code handles it.
+			name:       "a user and a suspender this server does not know",
+			suspenders: []client.SuspenderType{client.SuspenderTypeUser, "abuse"},
+			wantText:   []string{"would not bring it back", "abuse", "does not know this kind of suspension"},
+		},
+		{
+			name:       "crash looping",
+			suspenders: []client.SuspenderType{client.SuspenderTypeStuckCrashlooping},
+			wantText:   []string{"not by a user", "list_logs", "Render Dashboard"},
+		},
+		{
+			name:       "HIPAA enablement",
+			suspenders: []client.SuspenderType{client.SuspenderTypeHipaaEnablement},
+			wantText:   []string{"not by a user", "HIPAA", "Render Dashboard"},
+		},
+		{
+			name:       "a suspended parent service",
+			suspenders: []client.SuspenderType{client.SuspenderTypeParentService},
+			wantText:   []string{"not by a user", "Resume that service instead"},
+		},
+		{
+			name:       "nobody the API names",
+			suspenders: nil,
+			wantText:   []string{"not by a user", "does not report who suspended it"},
+		},
+	}
+	for _, tt := range refused {
+		t.Run("refuses a service suspended by "+tt.name+" without writing", func(t *testing.T) {
+			fakeClient, repo := newSuspensionTestClient(suspendedService(tt.suspenders...))
+
+			result, text := callSuspensionTool(t, resumeService(repo), map[string]any{"serviceId": testServiceId})
+
+			require.True(t, result.IsError, text)
+			for _, want := range tt.wantText {
+				assert.Contains(t, text, want)
+			}
+			assert.Equal(t, 0, fakeClient.ResumeServiceWithResponseCallCount())
+		})
+	}
+
+	t.Run("surfaces an API error", func(t *testing.T) {
+		fakeClient, repo := newSuspensionTestClient(suspendedService(client.SuspenderTypeUser))
+		fakeClient.ResumeServiceWithResponseReturns(&client.ResumeServiceResponse{
+			Body:         []byte(`{"message":"boom"}`),
+			HTTPResponse: &http.Response{StatusCode: http.StatusInternalServerError},
+		}, nil)
+
+		result, text := callSuspensionTool(t, resumeService(repo), map[string]any{"serviceId": testServiceId})
+
+		assert.True(t, result.IsError)
+		assert.Contains(t, text, "boom")
+	})
+
+	t.Run("surfaces a failed request", func(t *testing.T) {
+		fakeClient, repo := newSuspensionTestClient(suspendedService(client.SuspenderTypeUser))
+		fakeClient.ResumeServiceWithResponseReturns(nil, errors.New("connection reset"))
+
+		result, text := callSuspensionTool(t, resumeService(repo), map[string]any{"serviceId": testServiceId})
+
+		assert.True(t, result.IsError)
+		assert.Contains(t, text, "connection reset")
+	})
+}
+
+// Each tool is paired with a service it would otherwise write to, so a check
+// that stops running shows up as a write.
+func TestSuspensionToolsRejectBeforeCallingAPI(t *testing.T) {
+	tools := []struct {
+		tool    func(*Repo) server.ServerTool
+		service client.Service
+	}{
+		{tool: suspendService, service: runningService(client.WebService)},
+		{tool: resumeService, service: suspendedService(client.SuspenderTypeUser)},
+	}
+
+	for _, tc := range tools {
+		name := tc.tool(nil).Tool.Name
+		call := func(t *testing.T, fakeClient *fakes.FakeServiceRepoClient, repo *Repo, workspace string, args map[string]any) string {
+			t.Helper()
+			result, text := callCronJobTool(t, tc.tool(repo), workspace, args)
+			assert.True(t, result.IsError, text)
+			assert.Equal(t, 0, fakeClient.SuspendServiceWithResponseCallCount())
+			assert.Equal(t, 0, fakeClient.ResumeServiceWithResponseCallCount())
+			return text
+		}
+
+		t.Run(name+"/another workspace", func(t *testing.T) {
+			fakeClient, repo := newSuspensionTestClient(tc.service)
+
+			text := call(t, fakeClient, repo, "own-other", map[string]any{"serviceId": testServiceId})
+
+			assert.Contains(t, text, "belongs to workspace "+testOwnerId)
+			assert.Contains(t, text, "targets workspace own-other")
+		})
+
+		t.Run(name+"/missing serviceId", func(t *testing.T) {
+			fakeClient, repo := newSuspensionTestClient(tc.service)
+
+			text := call(t, fakeClient, repo, testOwnerId, map[string]any{})
+
+			assert.Contains(t, text, "serviceId")
+			assert.Equal(t, 0, fakeClient.RetrieveServiceWithResponseCallCount())
+		})
+
+		for _, blank := range []string{"", "   "} {
+			t.Run(fmt.Sprintf("%s/blank serviceId %q", name, blank), func(t *testing.T) {
+				fakeClient, repo := newSuspensionTestClient(tc.service)
+
+				text := call(t, fakeClient, repo, testOwnerId, map[string]any{"serviceId": blank})
+
+				assert.Contains(t, text, "serviceId is empty")
+				assert.Contains(t, text, "list_services")
+				assert.Equal(t, 0, fakeClient.RetrieveServiceWithResponseCallCount())
+			})
+		}
+
+		t.Run(name+"/service not found", func(t *testing.T) {
+			fakeClient, repo := newSuspensionTestClient(tc.service)
+			fakeClient.RetrieveServiceWithResponseReturns(&client.RetrieveServiceResponse{
+				Body:         []byte(`{"message":"not found"}`),
+				HTTPResponse: &http.Response{StatusCode: http.StatusNotFound},
+			}, nil)
+
+			text := call(t, fakeClient, repo, testOwnerId, map[string]any{"serviceId": testServiceId})
+
+			assert.Contains(t, text, "404")
+		})
+
+		for id, kind := range map[string]string{
+			"dpg-123456": "Postgres database", "red-123456": "Key Value instance", " dpg-654321 ": "Postgres database",
+		} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				fakeClient, repo := newSuspensionTestClient(tc.service)
+
+				text := call(t, fakeClient, repo, testOwnerId, map[string]any{"serviceId": id})
+
+				assert.Contains(t, text, kind)
+				assert.Contains(t, text, "no tool to suspend or resume a datastore")
+				assert.Equal(t, 0, fakeClient.RetrieveServiceWithResponseCallCount())
+			})
+		}
+	}
+}
+
+func TestSuspensionToolAnnotations(t *testing.T) {
+	for _, tool := range []server.ServerTool{suspendService(nil), resumeService(nil)} {
+		t.Run(tool.Tool.Name, func(t *testing.T) {
+			annotations := tool.Tool.Annotations
+			require.NotNil(t, annotations.ReadOnlyHint)
+			require.NotNil(t, annotations.DestructiveHint)
+			require.NotNil(t, annotations.IdempotentHint)
+			require.NotNil(t, annotations.OpenWorldHint)
+			assert.False(t, *annotations.ReadOnlyHint)
+			// Suspending takes the service offline, and resuming starts a deploy.
+			assert.True(t, *annotations.DestructiveHint)
+			assert.True(t, *annotations.IdempotentHint)
+			assert.True(t, *annotations.OpenWorldHint)
+			assert.Equal(t, []string{"serviceId"}, tool.Tool.InputSchema.Required)
+		})
+	}
+}
+
+func TestSuspensionToolsAreRegisteredOnlyWhenEnabled(t *testing.T) {
+	names := func(opts Options) []string {
+		var names []string
+		for _, tool := range Tools(nil, opts) {
+			names = append(names, tool.Tool.Name)
+		}
+		return names
+	}
+
+	disabled := names(Options{})
+	assert.NotContains(t, disabled, "suspend_service")
+	assert.NotContains(t, disabled, "resume_service")
+
+	enabled := names(Options{SuspendResume: true})
+	assert.Subset(t, enabled, []string{"suspend_service", "resume_service"})
+	// Enabling the tools adds them and changes nothing else.
+	assert.Equal(t, disabled, enabled[:len(disabled)])
+	assert.Len(t, enabled, len(disabled)+2)
 }

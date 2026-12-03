@@ -162,6 +162,12 @@ func (r *Resolver) validateResourceWorkspace(ctx context.Context, request mcp.Ca
 }
 
 func (r *Resolver) validateServiceWorkspace(ctx context.Context, serviceID string) (bool, error) {
+	serviceID = strings.TrimSpace(serviceID)
+	if serviceID == "" ||
+		strings.HasPrefix(serviceID, postgresResourceIDPrefix) ||
+		strings.HasPrefix(serviceID, keyValueResourceIDPrefix) {
+		return false, nil
+	}
 	response, err := r.client.RetrieveServiceWithResponse(ctx, serviceID)
 	if err != nil {
 		return false, fmt.Errorf("service %s: %w", serviceID, err)
