@@ -30,6 +30,7 @@ import (
 	"github.com/render-oss/render-mcp-server/pkg/oauth"
 	"github.com/render-oss/render-mcp-server/pkg/owner"
 	"github.com/render-oss/render-mcp-server/pkg/postgres"
+	"github.com/render-oss/render-mcp-server/pkg/project"
 	"github.com/render-oss/render-mcp-server/pkg/service"
 	"github.com/render-oss/render-mcp-server/pkg/session"
 	"github.com/render-oss/render-mcp-server/pkg/workflow"
@@ -252,6 +253,7 @@ func newStdioServer(apiClient *client.ClientWithResponses) (*server.MCPServer, *
 
 func buildWorkspaceScopedTools(c *client.ClientWithResponses) []server.ServerTool {
 	var tools []server.ServerTool
+	tools = append(tools, project.Tools(c)...)
 	tools = append(tools, service.Tools(c)...)
 	tools = append(tools, deploy.Tools(c)...)
 	tools = append(tools, event.Tools(c)...)

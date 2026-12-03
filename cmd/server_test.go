@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -998,6 +1000,119 @@ func TestListEventsToolRejectsForeignWorkspace(t *testing.T) {
 	require.Empty(t, renderAPI.eventQueries)
 }
 
+// Exercises list_projects over the real HTTP transport, covering tool
+// registration and that the workspaceId argument scopes the API request.
+func TestListProjectsToolOverHTTP(t *testing.T) {
+	httpTransport, renderAPI := newWorkspaceHTTPTestServer(t)
+
+	sessionID := initializeHTTPSession(t, httpTransport)
+
+	result := callHTTPTool(t, httpTransport, sessionID, "list_projects", map[string]any{
+		"workspaceId": "tea-projects",
+	})
+	require.False(t, result.IsError, "%+v", result.Content)
+
+	require.Len(t, renderAPI.projectQueries, 1)
+	require.Equal(t, []string{"tea-projects"}, renderAPI.projectQueries[0]["ownerId"])
+	require.Equal(t, "100", renderAPI.projectQueries[0].Get("limit"))
+	require.False(t, renderAPI.projectQueries[0].Has("cursor"))
+
+	require.JSONEq(t, `[{
+		"id": "prj-abc",
+		"name": "storefront",
+		"ownerId": "tea-projects",
+		"environmentIds": ["evm-prod", "evm-staging"],
+		"createdAt": "2026-09-20T00:00:00Z",
+		"updatedAt": "2026-09-21T00:00:00Z"
+	}]`, toolResultText(t, result))
+}
+
+// Continuing a bounded list_projects response forwards the cursor to the API
+// as a query param.
+func TestListProjectsToolForwardsCursorOverHTTP(t *testing.T) {
+	httpTransport, renderAPI := newWorkspaceHTTPTestServer(t)
+
+	sessionID := initializeHTTPSession(t, httpTransport)
+
+	result := callHTTPTool(t, httpTransport, sessionID, "list_projects", map[string]any{
+		"workspaceId": "tea-projects",
+		"cursor":      "prj-abc-cursor",
+	})
+	require.False(t, result.IsError, "%+v", result.Content)
+
+	require.Len(t, renderAPI.projectQueries, 1)
+	require.Equal(t, "prj-abc-cursor", renderAPI.projectQueries[0].Get("cursor"))
+	require.Equal(t, []string{"tea-projects"}, renderAPI.projectQueries[0]["ownerId"])
+}
+
+// A workspace with more projects than fit in one response comes back over
+// several calls on the real transport: the cursor reaches the client in the
+// tool's single text block, and following it returns every project once.
+func TestListProjectsToolPagesLargeWorkspaceOverHTTP(t *testing.T) {
+	httpTransport, renderAPI := newWorkspaceHTTPTestServer(t)
+	// About 1 KB per project, several times the 32 KiB response budget.
+	var expected []string
+	for i := range 120 {
+		id := fmt.Sprintf("prj-%d", i)
+		expected = append(expected, id)
+		renderAPI.projects = append(renderAPI.projects, client.ProjectWithCursor{
+			Cursor: fmt.Sprintf("cursor-%d", i),
+			Project: client.Project{
+				Id:             id,
+				Name:           strings.Repeat("n", 1000),
+				EnvironmentIds: []string{},
+				Owner:          client.Owner{Id: "tea-projects", Type: client.OwnerTypeTeam},
+			},
+		})
+	}
+
+	sessionID := initializeHTTPSession(t, httpTransport)
+	cursorInMessage := regexp.MustCompile(`cursor "([^"]+)"`)
+
+	var seen []string
+	arguments := map[string]any{"workspaceId": "tea-projects"}
+	for calls := 1; ; calls++ {
+		require.LessOrEqual(t, calls, len(expected), "list_projects did not finish")
+
+		result := callHTTPTool(t, httpTransport, sessionID, "list_projects", arguments)
+		require.False(t, result.IsError, "%+v", result.Content)
+
+		body, message, truncated := strings.Cut(toolResultText(t, result), "\n\n")
+		var projects []struct{ Id string }
+		require.NoError(t, json.Unmarshal([]byte(body), &projects))
+		require.NotEmpty(t, projects)
+		for _, project := range projects {
+			seen = append(seen, project.Id)
+		}
+
+		if !truncated {
+			break
+		}
+		match := cursorInMessage.FindStringSubmatch(message)
+		require.NotNil(t, match, "no cursor in %q", message)
+		arguments = map[string]any{"workspaceId": "tea-projects", "cursor": match[1]}
+	}
+
+	require.Equal(t, expected, seen)
+	require.Greater(t, len(renderAPI.projectQueries), 2, "expected several bounded calls")
+	for _, query := range renderAPI.projectQueries {
+		require.Equal(t, []string{"tea-projects"}, query["ownerId"])
+	}
+}
+
+// With no workspaceId and none selected in the session, list_projects must
+// not reach the API.
+func TestListProjectsToolRequiresWorkspaceOverHTTP(t *testing.T) {
+	httpTransport, renderAPI := newWorkspaceHTTPTestServer(t)
+
+	sessionID := initializeHTTPSession(t, httpTransport)
+
+	result := callHTTPTool(t, httpTransport, sessionID, "list_projects", map[string]any{})
+	require.True(t, result.IsError)
+	require.Contains(t, toolResultText(t, result), "list_workspaces")
+	require.Empty(t, renderAPI.projectQueries)
+}
+
 func newSessionlessStdioTestClient(t *testing.T, apiClient *client.ClientWithResponses) *mcpclient.Client {
 	t.Helper()
 	_, stdioTransport := newStdioServer(apiClient)
@@ -1051,16 +1166,20 @@ func newTestRenderClient(t *testing.T) (*client.ClientWithResponses, *fakeRender
 	return apiClient, renderAPI
 }
 
-// fakeRenderAPI is a stub that records the workspace IDs and event filters the mcp server sends to the render API,
-// and serves the service and Postgres bodies tests set. This stub is not intended for concurrent use.
+// fakeRenderAPI is a stub that records the workspace IDs, event filters, and project queries the mcp server sends
+// to the render API, and serves the service and Postgres bodies tests set. This stub is not intended for concurrent use.
 type fakeRenderAPI struct {
 	workspaceIDs            []string
 	servicesCallCount       int
 	serviceOwnerID          string
 	eventQueries            []url.Values
+	projectQueries          []url.Values
 	postgres                string
 	connectionInfo          string
 	connectionInfoCallCount int
+	// projects, when set, replaces the single default project and is served
+	// the way the API pages: up to limit items after the requested cursor.
+	projects []client.ProjectWithCursor
 }
 
 func (f *fakeRenderAPI) Do(r *http.Request) (*http.Response, error) {
@@ -1077,6 +1196,20 @@ func (f *fakeRenderAPI) Do(r *http.Request) (*http.Response, error) {
 		// selection. Service contents are irrelevant, so return an empty list.
 		f.workspaceIDs = append(f.workspaceIDs, r.URL.Query().Get("ownerId"))
 		body = "[]"
+	case r.URL.Path == "/v1/projects":
+		// Record the query so tests can verify the list was scoped to a workspace.
+		f.projectQueries = append(f.projectQueries, r.URL.Query())
+		body = `[{"cursor":"prj-abc-cursor","project":{"id":"prj-abc","name":"storefront",` +
+			`"createdAt":"2026-09-20T00:00:00Z","updatedAt":"2026-09-21T00:00:00Z",` +
+			`"environmentIds":["evm-prod","evm-staging"],` +
+			`"owner":{"id":"tea-projects","name":"Acme","email":"billing@acme.example","type":"team"}}}]`
+		if f.projects != nil {
+			page, err := f.projectsPage(r.URL.Query())
+			if err != nil {
+				return nil, err
+			}
+			body = page
+		}
 	case strings.HasSuffix(r.URL.Path, "/events"):
 		// Record the query so tests can verify the filters the tool sent.
 		f.eventQueries = append(f.eventQueries, r.URL.Query())
@@ -1100,6 +1233,32 @@ func (f *fakeRenderAPI) Do(r *http.Request) (*http.Response, error) {
 		Header:     http.Header{"Content-Type": {"application/json"}},
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}, nil
+}
+
+// projectsPage returns the JSON for the page of f.projects that follows the
+// query's cursor, at most limit long.
+func (f *fakeRenderAPI) projectsPage(query url.Values) (string, error) {
+	start := 0
+	if cursor := query.Get("cursor"); cursor != "" {
+		start = len(f.projects)
+		for i, item := range f.projects {
+			if item.Cursor == cursor {
+				start = i + 1
+				break
+			}
+		}
+	}
+	limit, err := strconv.Atoi(query.Get("limit"))
+	if err != nil {
+		return "", fmt.Errorf("projects request has no usable limit: %w", err)
+	}
+	end := min(start+limit, len(f.projects))
+
+	page, err := json.Marshal(f.projects[start:end])
+	if err != nil {
+		return "", err
+	}
+	return string(page), nil
 }
 
 func (f *fakeRenderAPI) lastWorkspaceID() string {

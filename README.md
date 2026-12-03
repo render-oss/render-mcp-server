@@ -67,6 +67,16 @@ session-based behavior is deprecated and is scheduled for removal. When the serv
 `FEATURES_ENABLED=sole-workspace`, a call with no workspace selected uses the credential's workspace if
 it can access exactly one, without saving it to the session.
 
+### Projects
+
+- **list_projects** - List the projects in the workspace
+
+  - `cursor`: Where to continue a previous call that reported more projects (string, optional)
+
+  Each project returns its `id`, `name`, `ownerId`, `environmentIds`, `createdAt`, and `updatedAt`. Services, Postgres instances, and Key Value instances report the environment they belong to as `environmentId`, so match those IDs to see what a project contains. Environment names are not returned.
+
+  One call returns at most 32 KB of projects. When more exist, the response ends with a cursor to pass to the next call.
+
 ### Services
 
 - **list_services** - List all services in your Render account
