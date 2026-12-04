@@ -592,7 +592,7 @@ func unapprovedBlueprintAndSync(ownerID string) (
 
 func TestBlueprintToolRegistration(t *testing.T) {
 	s := newMCPServer(nil)
-	for _, name := range []string{"create_blueprint", "get_blueprint", "plan_blueprint", "approve_blueprint", "update_blueprint"} {
+	for _, name := range []string{"list_blueprints", "create_blueprint", "get_blueprint", "plan_blueprint", "approve_blueprint", "update_blueprint"} {
 		t.Run(name, func(t *testing.T) {
 			tool := s.GetTool(name)
 			require.NotNil(t, tool)
@@ -607,6 +607,54 @@ func TestBlueprintToolRegistration(t *testing.T) {
 
 // TestBlueprintToolsOverHTTP exercises the tool happy paths over a fully configured mcp server
 func TestBlueprintToolsOverHTTP(t *testing.T) {
+	t.Run("list scopes each page to the requested workspace", func(t *testing.T) {
+		const workspaceID = "tea-blueprints"
+		const cursor = "next/page+cursor="
+		page := []client.BlueprintWithCursor{{
+			Blueprint: blueprintclient.Blueprint{
+				Id: "exs-app", OwnerId: workspaceID, Name: "my-app",
+				Repo: "https://github.com/example/my-app", Branch: "main", Path: "render.yaml",
+				AutoSync: true, Status: blueprintclient.StatusInSync,
+			},
+			Cursor: cursor,
+		}}
+		pageReply := jsonReply(t, http.StatusOK, page)
+		emptyReply := jsonReply(t, http.StatusOK, []client.BlueprintWithCursor{})
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /v1/owners/"+workspaceID, jsonReply(t, http.StatusOK, client.Owner{
+			Id: workspaceID, Name: "Blueprints", Type: client.OwnerTypeTeam,
+		}))
+		var listCalls atomic.Int32
+		mux.HandleFunc("GET /v1/blueprints", func(w http.ResponseWriter, r *http.Request) {
+			listCalls.Add(1)
+			assert.Equal(t, []string{workspaceID}, r.URL.Query()["ownerId"])
+			assert.Equal(t, "1", r.URL.Query().Get("limit"))
+			if r.URL.Query().Get("cursor") == "" {
+				pageReply(w, r)
+				return
+			}
+			assert.Equal(t, cursor, r.URL.Query().Get("cursor"))
+			emptyReply(w, r)
+		})
+		httpTransport, sessionID := startSelectedWorkspaceSession(t, mux, "tea-selected")
+		args := map[string]any{"workspaceId": workspaceID, "limit": 1}
+
+		first := callHTTPTool(t, httpTransport, sessionID, "list_blueprints", args)
+
+		require.False(t, first.IsError, "%+v", first.Content)
+		require.Equal(t, int32(1), listCalls.Load())
+		_, returnedCursor, found := strings.Cut(toolResultText(t, first), "\n\n cursor: ")
+		require.True(t, found)
+		assert.Equal(t, cursor, returnedCursor)
+		args["cursor"] = returnedCursor
+
+		last := callHTTPTool(t, httpTransport, sessionID, "list_blueprints", args)
+
+		require.False(t, last.IsError, "%+v", last.Content)
+		assert.Equal(t, int32(2), listCalls.Load())
+		assert.Equal(t, "[]\n\n cursor: \"\"", toolResultText(t, last))
+	})
+
 	t.Run("create forwards its inputs and returns the Blueprint and first plan", func(t *testing.T) {
 		workspaceID := "tea-blueprints"
 		repoURL := "https://github.com/example/my-app"

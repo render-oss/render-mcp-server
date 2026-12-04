@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path"
 	"strings"
 
@@ -35,12 +36,81 @@ const planningOutcomeGuidance = "Read planningOutcome to determine the next step
 func Tools(c *client.ClientWithResponses) []server.ServerTool {
 	repo := NewRepo(c)
 	return []server.ServerTool{
+		listBlueprints(repo),
 		getBlueprint(repo),
 		planBlueprint(repo),
 		approveBlueprint(repo),
 		updateBlueprint(repo),
 		createBlueprint(repo),
 	}
+}
+
+func listBlueprints(repo *Repo) server.ServerTool {
+	return server.ServerTool{
+		Tool: mcp.NewTool("list_blueprints",
+			mcp.WithDescription("This tool is in public alpha (early access). Access to this tool and its contract are subject to change. "+
+				"List one page of Blueprints in the workspace whose first sync has been approved. "+
+				"Blueprints awaiting their first approval are excluded, even after create_blueprint or plan_blueprint succeeds. "+
+				"Use get_blueprint with a known Blueprint ID to retrieve those Blueprints or inspect managed resource IDs. "+
+				"The response contains a JSON array followed by a cursor. Pass that cursor to list_blueprints with the same workspace to continue. "+
+				"A cursor does not guarantee another page has results; an empty page ends the list. "+
+				"Blueprint status describes syncing, not service health or approval of the latest plan."),
+			mcp.WithToolAnnotation(mcp.ToolAnnotation{
+				Title:           "List Blueprints",
+				ReadOnlyHint:    new(true),
+				DestructiveHint: new(false),
+				IdempotentHint:  new(true),
+				OpenWorldHint:   new(false),
+			}),
+			mcp.WithNumber("limit",
+				mcp.Description("The maximum number of Blueprints to return in one page. Must be an integer from 1 to 100."),
+				mcp.DefaultNumber(20), mcp.Min(1), mcp.Max(100),
+			),
+			mcp.WithString("cursor",
+				mcp.Description("The cursor returned by the previous list_blueprints call. Omit it or use an empty string for the first page."),
+				mcp.DefaultString(""),
+			),
+		),
+		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			params, err := listBlueprintsParams(request)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			blueprints, cursor, err := repo.ListBlueprints(ctx, params)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			responseJSON, err := json.Marshal(blueprints)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			responseText := string(responseJSON) + "\n\n cursor: "
+			if cursor == nil {
+				responseText += `""`
+			} else {
+				responseText += *cursor
+			}
+			return mcp.NewToolResultText(responseText), nil
+		},
+	}
+}
+
+func listBlueprintsParams(request mcp.CallToolRequest) (*client.ListBlueprintsParams, error) {
+	params := &client.ListBlueprintsParams{Limit: new(20)}
+	if limit, ok, err := validate.OptionalToolParam[float64](request, "limit"); err != nil {
+		return nil, err
+	} else if ok {
+		if limit < 1 || limit > 100 || math.Trunc(limit) != limit {
+			return nil, fmt.Errorf("limit must be an integer from 1 to 100")
+		}
+		params.Limit = new(int(limit))
+	}
+	if cursor, ok, err := validate.OptionalToolParam[string](request, "cursor"); err != nil {
+		return nil, err
+	} else if ok && cursor != "" {
+		params.Cursor = &cursor
+	}
+	return params, nil
 }
 
 func getBlueprint(repo *Repo) server.ServerTool {

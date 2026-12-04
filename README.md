@@ -404,6 +404,14 @@ The Blueprint tools are in public alpha (early access). Their availability and c
 
 All Blueprint tools require a workspace, supplied through `workspaceId` or the selected workspace. Calls using a Blueprint ID verify that it belongs to that workspace before returning details or making changes, including before its first sync is approved.
 
+- **list_blueprints** - List one page of Blueprints whose first sync has been approved
+
+  - `workspaceId`: Workspace to list Blueprints in (string, optional). Falls back to the selected workspace when omitted.
+  - `limit`: Maximum number of Blueprints per page (integer, optional). Defaults to `20`; accepts `1` through `100`.
+  - `cursor`: Cursor returned by the previous call (string, optional). Omit it or use an empty string for the first page.
+
+  Returns a JSON array followed by a cursor. Use that cursor with the same workspace to continue; an empty page ends the list. Blueprints awaiting their first approval are excluded, even after creation or planning succeeds. Use `get_blueprint` with a known ID to retrieve them or inspect managed resource IDs. Listing does not indicate whether the latest plan has been approved or whether services are healthy.
+
 - **create_blueprint** - Create a Blueprint from a remote repository and plan its first sync
 
   - `repoUrl`: Public repository URL or a repository accessible through a connected Git provider (string, required). Accepts `https://` or `ssh://` URLs without query strings or fragments. SSH URLs are converted to HTTPS; SCP-style remotes such as `git@host:path` are not accepted.

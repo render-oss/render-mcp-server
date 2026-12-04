@@ -43,6 +43,17 @@ type FakeBlueprintRepoClient struct {
 		result1 *client.CreateBlueprintResponse
 		result2 error
 	}
+	ListBlueprintsWithResponseStub        func(context.Context, *client.ListBlueprintsParams, ...client.RequestEditorFn) (*client.ListBlueprintsResponse, error)
+	listBlueprintsWithResponseMutex       sync.RWMutex
+	listBlueprintsWithResponseArgsForCall []FakeBlueprintRepoClientListBlueprintsWithResponseArgs
+	listBlueprintsWithResponseReturns     struct {
+		result1 *client.ListBlueprintsResponse
+		result2 error
+	}
+	listBlueprintsWithResponseReturnsOnCall map[int]struct {
+		result1 *client.ListBlueprintsResponse
+		result2 error
+	}
 	RetrieveBlueprintWithResponseStub        func(context.Context, clienta.BlueprintId, ...client.RequestEditorFn) (*client.RetrieveBlueprintResponse, error)
 	retrieveBlueprintWithResponseMutex       sync.RWMutex
 	retrieveBlueprintWithResponseArgsForCall []FakeBlueprintRepoClientRetrieveBlueprintWithResponseArgs
@@ -89,6 +100,13 @@ type FakeBlueprintRepoClientCreateBlueprintSyncWithResponseArgs struct {
 type FakeBlueprintRepoClientCreateBlueprintWithResponseArgs struct {
 	Arg1 context.Context
 	Arg2 client.CreateBlueprintJSONRequestBody
+	Arg3 []client.RequestEditorFn
+}
+
+// FakeBlueprintRepoClientListBlueprintsWithResponseArgs holds the arguments of one call to ListBlueprintsWithResponse.
+type FakeBlueprintRepoClientListBlueprintsWithResponseArgs struct {
+	Arg1 context.Context
+	Arg2 *client.ListBlueprintsParams
 	Arg3 []client.RequestEditorFn
 }
 
@@ -328,6 +346,81 @@ func (fake *FakeBlueprintRepoClient) CreateBlueprintWithResponseReturnsOnCall(i 
 	}
 	fake.createBlueprintWithResponseReturnsOnCall[i] = struct {
 		result1 *client.CreateBlueprintResponse
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeBlueprintRepoClient) ListBlueprintsWithResponse(arg1 context.Context, arg2 *client.ListBlueprintsParams, arg3 ...client.RequestEditorFn) (*client.ListBlueprintsResponse, error) {
+	var arg3Copy []client.RequestEditorFn
+	if arg3 != nil {
+		arg3Copy = make([]client.RequestEditorFn, len(arg3))
+		copy(arg3Copy, arg3)
+	}
+	fake.listBlueprintsWithResponseMutex.Lock()
+	ret, specificReturn := fake.listBlueprintsWithResponseReturnsOnCall[len(fake.listBlueprintsWithResponseArgsForCall)]
+	fake.listBlueprintsWithResponseArgsForCall = append(fake.listBlueprintsWithResponseArgsForCall, FakeBlueprintRepoClientListBlueprintsWithResponseArgs{arg1, arg2, arg3Copy})
+	stub := fake.ListBlueprintsWithResponseStub
+	fakeReturns := fake.listBlueprintsWithResponseReturns
+	fake.recordInvocation("ListBlueprintsWithResponse", []interface{}{arg1, arg2, arg3Copy})
+	fake.listBlueprintsWithResponseMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3...)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeBlueprintRepoClient) ListBlueprintsWithResponseCallCount() int {
+	fake.listBlueprintsWithResponseMutex.RLock()
+	defer fake.listBlueprintsWithResponseMutex.RUnlock()
+	return len(fake.listBlueprintsWithResponseArgsForCall)
+}
+
+func (fake *FakeBlueprintRepoClient) ListBlueprintsWithResponseCalls(stub func(context.Context, *client.ListBlueprintsParams, ...client.RequestEditorFn) (*client.ListBlueprintsResponse, error)) {
+	fake.listBlueprintsWithResponseMutex.Lock()
+	defer fake.listBlueprintsWithResponseMutex.Unlock()
+	fake.ListBlueprintsWithResponseStub = stub
+}
+
+func (fake *FakeBlueprintRepoClient) ListBlueprintsWithResponseArgsForCall(i int) (context.Context, *client.ListBlueprintsParams, []client.RequestEditorFn) {
+	fake.listBlueprintsWithResponseMutex.RLock()
+	defer fake.listBlueprintsWithResponseMutex.RUnlock()
+	argsForCall := fake.listBlueprintsWithResponseArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeBlueprintRepoClient) ListBlueprintsWithResponseArgs() []FakeBlueprintRepoClientListBlueprintsWithResponseArgs {
+	fake.listBlueprintsWithResponseMutex.RLock()
+	defer fake.listBlueprintsWithResponseMutex.RUnlock()
+	args := make([]FakeBlueprintRepoClientListBlueprintsWithResponseArgs, len(fake.listBlueprintsWithResponseArgsForCall))
+	copy(args, fake.listBlueprintsWithResponseArgsForCall)
+	return args
+}
+
+func (fake *FakeBlueprintRepoClient) ListBlueprintsWithResponseReturns(result1 *client.ListBlueprintsResponse, result2 error) {
+	fake.listBlueprintsWithResponseMutex.Lock()
+	defer fake.listBlueprintsWithResponseMutex.Unlock()
+	fake.ListBlueprintsWithResponseStub = nil
+	fake.listBlueprintsWithResponseReturns = struct {
+		result1 *client.ListBlueprintsResponse
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeBlueprintRepoClient) ListBlueprintsWithResponseReturnsOnCall(i int, result1 *client.ListBlueprintsResponse, result2 error) {
+	fake.listBlueprintsWithResponseMutex.Lock()
+	defer fake.listBlueprintsWithResponseMutex.Unlock()
+	fake.ListBlueprintsWithResponseStub = nil
+	if fake.listBlueprintsWithResponseReturnsOnCall == nil {
+		fake.listBlueprintsWithResponseReturnsOnCall = make(map[int]struct {
+			result1 *client.ListBlueprintsResponse
+			result2 error
+		})
+	}
+	fake.listBlueprintsWithResponseReturnsOnCall[i] = struct {
+		result1 *client.ListBlueprintsResponse
 		result2 error
 	}{result1, result2}
 }

@@ -6,11 +6,14 @@ import (
 
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	blueprintclient "github.com/render-oss/render-mcp-server/pkg/client/blueprints"
+	"github.com/render-oss/render-mcp-server/pkg/config"
+	"github.com/render-oss/render-mcp-server/pkg/session"
 	"github.com/render-oss/render-mcp-server/pkg/validate"
 )
 
 //go:generate go tool counterfeiter -o ../fakes/fakeblueprintrepoclient_gen.go . blueprintRepoClient
 type blueprintRepoClient interface {
+	ListBlueprintsWithResponse(ctx context.Context, params *client.ListBlueprintsParams, reqEditors ...client.RequestEditorFn) (*client.ListBlueprintsResponse, error)
 	RetrieveBlueprintWithResponse(ctx context.Context, blueprintID blueprintclient.BlueprintId, reqEditors ...client.RequestEditorFn) (*client.RetrieveBlueprintResponse, error)
 	CreateBlueprintWithResponse(ctx context.Context, body client.CreateBlueprintJSONRequestBody, reqEditors ...client.RequestEditorFn) (*client.CreateBlueprintResponse, error)
 	ApproveBlueprintWithResponse(ctx context.Context, blueprintID blueprintclient.BlueprintId, body client.ApproveBlueprintJSONRequestBody, reqEditors ...client.RequestEditorFn) (*client.ApproveBlueprintResponse, error)
@@ -24,6 +27,36 @@ type Repo struct {
 
 func NewRepo(c blueprintRepoClient) *Repo {
 	return &Repo{client: c}
+}
+
+func (r *Repo) ListBlueprints(ctx context.Context, params *client.ListBlueprintsParams) ([]blueprintclient.Blueprint, *client.Cursor, error) {
+	workspace, err := session.FromContext(ctx).GetWorkspace(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if workspace == "" {
+		return nil, nil, config.ErrNoWorkspace
+	}
+	params.OwnerId = new([]string{workspace})
+
+	response, err := r.client.ListBlueprintsWithResponse(ctx, params)
+	if err != nil {
+		return nil, nil, err
+	}
+	body, err := client.BodyFromResponse(ctx, response.JSON200, response)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	blueprints := make([]blueprintclient.Blueprint, 0, len(*body))
+	for _, item := range *body {
+		blueprints = append(blueprints, item.Blueprint)
+	}
+	var cursor *client.Cursor
+	if len(*body) > 0 {
+		cursor = &(*body)[len(*body)-1].Cursor
+	}
+	return blueprints, cursor, nil
 }
 
 func (r *Repo) CreateBlueprint(ctx context.Context, input client.CreateBlueprintJSONRequestBody) (*blueprintclient.CreateBlueprintResponse, error) {
