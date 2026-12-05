@@ -1003,11 +1003,16 @@ func suspensionHandler(
 func updateEnvVars(serviceRepo *Repo, deployRepo *deploy.Repo) server.ServerTool {
 	return server.ServerTool{
 		Tool: mcp.NewTool("update_environment_variables",
-			mcp.WithDescription("Update environment variables for a service. "+
+			mcp.WithDescription("Update environment variables for a service, then deploy it. "+
 				"By default, environment variables passed in will be merged with the service's "+
-				"existing environment variables. This makes it safe to update environment variables"+
+				"existing environment variables. This makes it safe to update environment variables "+
 				"without pulling the existing ones into the MCP host's context. "+
-				"To replace all existing environment variables, set the 'replace' parameter to 'true'."),
+				"To replace all existing environment variables, set the 'replace' parameter to 'true'. "+
+				"By default this tool triggers a deploy of the service's latest commit on its configured branch, "+
+				"even when autoDeploy is off, and returns that deploy so you can follow it with get_deploy. "+
+				"Do not call trigger_deploy afterwards; that queues a second deploy. "+
+				"Set 'deploy' to false to save the variables without deploying, for example to batch several "+
+				"changes into one later deploy. Saved values apply only to deploys started after the save."),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
 				Title:           "Update environment variables",
 				ReadOnlyHint:    pointers.From(false),
@@ -1022,6 +1027,11 @@ func updateEnvVars(serviceRepo *Repo, deployRepo *deploy.Repo) server.ServerTool
 				mcp.Description("Whether to replace all existing environment variables with the "+
 					"provided list, or merge with the existing ones. Defaults to false."),
 				mcp.DefaultBool(false),
+			),
+			mcp.WithBoolean("deploy",
+				mcp.Description("Whether to trigger a deploy after saving the variables. Defaults to true. "+
+					"When false, the new values take effect on the service's next deploy."),
+				mcp.DefaultBool(true),
 			),
 			mcp.WithArray("envVars",
 				mcp.Required(),
@@ -1079,12 +1089,21 @@ func updateEnvVars(serviceRepo *Repo, deployRepo *deploy.Repo) server.ServerTool
 				}
 			}
 
+			shouldDeploy, ok, err := validate.OptionalToolParam[bool](request, "deploy")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
 			_, err = serviceRepo.UpdateEnvVars(ctx, serviceId, envVarsToSet)
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
 
-			// Now trigger a deploy so that the updated environment variables are picked up
+			if ok && !shouldDeploy {
+				return mcp.NewToolResultText("Environment variables updated. No deploy was triggered; " +
+					"the new values take effect on the service's next deploy."), nil
+			}
+
 			triggeredDeploy, err := deployRepo.TriggerDeploy(ctx, serviceId, false)
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil

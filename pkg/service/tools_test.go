@@ -98,18 +98,22 @@ func TestUpdateEnvVarsTool(t *testing.T) {
 		envVarInput("KEY1", "new_value1"),
 		envVarInput("KEY3", "new_value3"),
 	}
-	expectedResponseIncludes := "Environment variables updated. A new deploy has been triggered to pick up the changes."
 	sensitiveInfo := "sensitive information"
 
 	tests := []struct {
-		name            string
-		replace         bool
-		expectedEnvVars []envvar.EnvVarInput
+		name             string
+		replace          bool
+		deploy           *bool
+		expectedEnvVars  []envvar.EnvVarInput
+		expectedResponse string
+		expectedDeploys  int
 	}{
 		{
-			name:            "Replace existing env vars, does not include sensitive info",
-			replace:         true,
-			expectedEnvVars: newEnvVars,
+			name:             "Replace existing env vars, does not include sensitive info",
+			replace:          true,
+			expectedEnvVars:  newEnvVars,
+			expectedResponse: "A new deploy has been triggered to pick up the changes.",
+			expectedDeploys:  1,
 		},
 		{
 			name:    "Merge with existing env vars, does not include sensitive info",
@@ -119,6 +123,24 @@ func TestUpdateEnvVarsTool(t *testing.T) {
 				envVarInput("KEY2", "old_value2"),
 				envVarInput("KEY3", "new_value3"),
 			},
+			expectedResponse: "A new deploy has been triggered to pick up the changes.",
+			expectedDeploys:  1,
+		},
+		{
+			name:             "deploy=true triggers a deploy",
+			replace:          true,
+			deploy:           pointers.From(true),
+			expectedEnvVars:  newEnvVars,
+			expectedResponse: "A new deploy has been triggered to pick up the changes.",
+			expectedDeploys:  1,
+		},
+		{
+			name:             "deploy=false saves without deploying",
+			replace:          true,
+			deploy:           pointers.From(false),
+			expectedEnvVars:  newEnvVars,
+			expectedResponse: "No deploy was triggered",
+			expectedDeploys:  0,
 		},
 	}
 
@@ -173,6 +195,9 @@ func TestUpdateEnvVarsTool(t *testing.T) {
 				"replace":   tt.replace,
 				"envVars":   envVarInputsAsParams(newEnvVars),
 			}
+			if tt.deploy != nil {
+				request.Params.Arguments.(map[string]interface{})["deploy"] = *tt.deploy
+			}
 
 			tool := updateEnvVars(repo, deployRepo)
 			result, err := tool.Handler(createTestContext(t, ownerId), request)
@@ -182,12 +207,18 @@ func TestUpdateEnvVarsTool(t *testing.T) {
 
 			for _, content := range result.Content {
 				if textContent, ok := content.(mcp.TextContent); ok {
-					assert.Contains(t, textContent.Text, expectedResponseIncludes)
-					assert.Contains(t, textContent.Text, deployId)
+					assert.Contains(t, textContent.Text, "Environment variables updated.")
+					assert.Contains(t, textContent.Text, tt.expectedResponse)
+					if tt.expectedDeploys > 0 {
+						assert.Contains(t, textContent.Text, deployId)
+					}
 					// Verify that we don't include sensitive info
 					assert.NotContains(t, textContent.Text, sensitiveInfo)
 				}
 			}
+
+			assert.Equal(t, 1, fakeClient.UpdateEnvVarsForServiceWithResponseCallCount())
+			assert.Equal(t, tt.expectedDeploys, fakeDeployClient.CreateDeployWithResponseCallCount())
 
 			_, _, updateEnvVarInput, _ := fakeClient.UpdateEnvVarsForServiceWithResponseArgsForCall(0)
 			if tt.replace {

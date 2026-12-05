@@ -193,9 +193,11 @@ it can access exactly one, without saving it to the session.
 - **resume_service** - Resume a service that a user suspended. Most services come back through a new deploy, which for a service built from a Git repo builds the latest commit on its branch; follow it with `list_deploys`. A service on the free plan resumes without a new deploy. If the service is not suspended, nothing is changed and the result has status `not_suspended`. A service that Render suspended (`suspenders` in `get_service` contains `billing`, `admin`, `unknown`, or a value this tool does not recognize) cannot be resumed with this tool: it changes nothing and returns an error that says what to do, such as fixing the workspace's billing in the Render Dashboard. Only available when the server runs with `FEATURES_ENABLED=service-suspend`.
   - `serviceId`: The ID of the service to resume (string, required)
 
-- **update_environment_variables** - Update all environment variables for a service
+- **update_environment_variables** - Update environment variables for a service. By default this triggers a deploy, even when auto-deploy is off
   - `serviceId`: The ID of the service to update (string, required)
-  - `envVars`: Complete list of environment variables (array, required)
+  - `envVars`: Environment variables to set, as `key`/`value` objects (array, required)
+  - `replace`: Replace all existing variables instead of merging, defaults to `false` (boolean, optional)
+  - `deploy`: Trigger a deploy after saving, defaults to `true`. Set `false` to save without deploying (boolean, optional)
 
 - **update_web_service** - Direct updates to a web service are not supported through the MCP server. This tool returns a link to the service's settings in the Render Dashboard, where changes can be made (or via the [Render API](https://render.com/docs/api-reference)).
 
