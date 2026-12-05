@@ -97,6 +97,28 @@ func (s *Repo) ListEnvVars(ctx context.Context, serviceId string, params *client
 	return client.ListAll(ctx, listEnvParams, s.listEnvVarsPage)
 }
 
+// ListEnvVarKeys returns the sorted names of a service's own environment
+// variables. Values are dropped here so they never reach a tool result.
+func (s *Repo) ListEnvVarKeys(ctx context.Context, serviceId string) ([]string, error) {
+	if strings.HasPrefix(serviceId, "dpg-") || strings.HasPrefix(serviceId, "red-") {
+		return nil, fmt.Errorf("%s is a Postgres database or Key Value instance, not a service. "+
+			"Pass the ID of a service from list_services", serviceId)
+	}
+	if _, err := s.getOwnedService(ctx, serviceId); err != nil {
+		return nil, err
+	}
+	envVars, err := s.ListEnvVars(ctx, serviceId, &client.GetEnvVarsForServiceParams{})
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(envVars))
+	for _, envVar := range envVars {
+		keys = append(keys, envVar.Key)
+	}
+	slices.Sort(keys)
+	return keys, nil
+}
+
 func (s *Repo) listEnvVarsPage(ctx context.Context, params *ListEnvParams) ([]*client.EnvVar, *client.Cursor, error) {
 	resp, err := s.client.GetEnvVarsForServiceWithResponse(ctx, params.serviceId, params.GetEnvVarsForServiceParams)
 	if err != nil {

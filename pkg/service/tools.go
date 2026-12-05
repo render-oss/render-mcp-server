@@ -35,6 +35,7 @@ func Tools(c *client.ClientWithResponses, opts Options) []server.ServerTool {
 		createCronJob(serviceRepo),
 		runCronJob(serviceRepo),
 		cancelCronJobRun(serviceRepo),
+		listEnvVars(serviceRepo),
 		updateEnvVars(serviceRepo, deployRepo),
 	}
 	if opts.SuspendResume {
@@ -997,6 +998,54 @@ func suspensionHandler(
 		}
 
 		return mcp.NewToolResultText(string(respJSON)), nil
+	}
+}
+
+func listEnvVars(serviceRepo *Repo) server.ServerTool {
+	return server.ServerTool{
+		Tool: mcp.NewTool("list_environment_variables",
+			mcp.WithDescription("List the names of the environment variables set on a service. "+
+				"Returns key names only, never values, so it is safe for read-only audits and "+
+				"for checking whether a required key is set before a deploy. Variables that come "+
+				"from linked environment groups are not included. To check or copy a value, ask "+
+				"the user to look in the Render Dashboard. Before changing a variable, use this to "+
+				"confirm its exact name, then call update_environment_variables without replace "+
+				"so the other variables are kept."),
+			mcp.WithToolAnnotation(mcp.ToolAnnotation{
+				Title:           "List environment variable names",
+				ReadOnlyHint:    pointers.From(true),
+				DestructiveHint: pointers.From(false),
+				IdempotentHint:  pointers.From(true),
+				OpenWorldHint:   pointers.From(false),
+			}),
+			mcp.WithString("serviceId",
+				mcp.Required(),
+				mcp.Description("The ID of the service. Use list_services to find it. "+
+					"Postgres and Key Value IDs are not accepted."),
+			),
+		),
+		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			serviceId, err := validate.RequiredToolParam[string](request, "serviceId")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			serviceId = strings.TrimSpace(serviceId)
+			if serviceId == "" {
+				return mcp.NewToolResultError("serviceId is empty. Pass the ID of the service; " +
+					"list_services returns it"), nil
+			}
+
+			keys, err := serviceRepo.ListEnvVarKeys(ctx, serviceId)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			respJSON, err := json.Marshal(map[string]any{"serviceId": serviceId, "keys": keys})
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(string(respJSON)), nil
+		},
 	}
 }
 

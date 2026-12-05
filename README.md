@@ -193,6 +193,9 @@ it can access exactly one, without saving it to the session.
 - **resume_service** - Resume a service that a user suspended. Most services come back through a new deploy, which for a service built from a Git repo builds the latest commit on its branch; follow it with `list_deploys`. A service on the free plan resumes without a new deploy. If the service is not suspended, nothing is changed and the result has status `not_suspended`. A service that Render suspended (`suspenders` in `get_service` contains `billing`, `admin`, `unknown`, or a value this tool does not recognize) cannot be resumed with this tool: it changes nothing and returns an error that says what to do, such as fixing the workspace's billing in the Render Dashboard. Only available when the server runs with `FEATURES_ENABLED=service-suspend`.
   - `serviceId`: The ID of the service to resume (string, required)
 
+- **list_environment_variables** - List the names of the environment variables set on a service, sorted. Values are never returned. Variables from linked environment groups are not included.
+  - `serviceId`: The ID of the service (string, required)
+
 - **update_environment_variables** - Update environment variables for a service. By default this triggers a deploy, even when auto-deploy is off
   - `serviceId`: The ID of the service to update (string, required)
   - `envVars`: Environment variables to set, as `key`/`value` objects (array, required)

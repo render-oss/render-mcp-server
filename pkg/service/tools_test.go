@@ -268,6 +268,88 @@ func TestUpdateEnvVarsToolWorkspaceMismatch(t *testing.T) {
 	assert.Equal(t, 0, fakeDeployClient.CreateDeployWithResponseCallCount())
 }
 
+func TestListEnvVarsTool(t *testing.T) {
+	ownedService := &client.RetrieveServiceResponse{
+		JSON200:      &client.Service{Id: "srv-123", OwnerId: "own-123"},
+		HTTPResponse: &http.Response{StatusCode: 200},
+	}
+	tests := []struct {
+		name          string
+		serviceId     string
+		workspace     string
+		envVarsStatus int
+		wantError     string
+		wantKeys      []string
+		wantEnvCalls  int
+	}{
+		{
+			name:          "returns sorted names without values",
+			serviceId:     " srv-123 ",
+			workspace:     "own-123",
+			envVarsStatus: 200,
+			wantKeys:      []string{"API_KEY", "DATABASE_URL"},
+			wantEnvCalls:  1,
+		},
+		{
+			name:      "refuses a service in another workspace before reading env vars",
+			serviceId: "srv-123",
+			workspace: "own-other",
+			wantError: "own-123",
+		},
+		{
+			name:      "rejects a Postgres ID",
+			serviceId: "dpg-123",
+			workspace: "own-123",
+			wantError: "not a service",
+		},
+		{
+			name:          "reports an API error",
+			serviceId:     "srv-123",
+			workspace:     "own-123",
+			envVarsStatus: 500,
+			wantError:     "500",
+			wantEnvCalls:  1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeClient := &fakes.FakeServiceRepoClient{}
+			fakeClient.RetrieveServiceWithResponseReturns(ownedService, nil)
+			fakeClient.GetEnvVarsForServiceWithResponseReturns(&client.GetEnvVarsForServiceResponse{
+				JSON200: &[]client.EnvVarWithCursor{
+					{EnvVar: client.EnvVar{Key: "DATABASE_URL", Value: "secret-db"}, Cursor: "c1"},
+					{EnvVar: client.EnvVar{Key: "API_KEY", Value: "secret-key"}, Cursor: "c2"},
+				},
+				HTTPResponse: &http.Response{StatusCode: tt.envVarsStatus},
+			}, nil)
+
+			request := mcp.CallToolRequest{}
+			request.Params.Arguments = map[string]any{"serviceId": tt.serviceId}
+			result, err := listEnvVars(NewRepo(fakeClient)).Handler(createTestContext(t, tt.workspace), request)
+
+			require.NoError(t, err)
+			text := result.Content[0].(mcp.TextContent).Text
+			assert.Equal(t, tt.wantEnvCalls, fakeClient.GetEnvVarsForServiceWithResponseCallCount())
+			assert.NotContains(t, text, "secret")
+			if tt.wantError != "" {
+				assert.True(t, result.IsError)
+				assert.Contains(t, text, tt.wantError)
+				return
+			}
+			require.False(t, result.IsError, text)
+			var got struct {
+				ServiceId string   `json:"serviceId"`
+				Keys      []string `json:"keys"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(text), &got))
+			assert.Equal(t, tt.wantKeys, got.Keys)
+			assert.Equal(t, "srv-123", got.ServiceId)
+			_, gotServiceId, _, _ := fakeClient.GetEnvVarsForServiceWithResponseArgsForCall(0)
+			assert.Equal(t, "srv-123", gotServiceId)
+		})
+	}
+}
+
 func envVarInput(key, value string) envvar.EnvVarInput {
 	var input envvar.EnvVarInput
 	input.FromEnvVarKeyValue(envvar.EnvVarKeyValue{
