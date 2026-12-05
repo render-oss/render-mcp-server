@@ -56,9 +56,78 @@ func TestListServicesTool(t *testing.T) {
 	})
 }
 
-func callListServices(t *testing.T, fakeClient *fakes.FakeServiceRepoClient) (*mcp.CallToolResult, string) {
+func TestListServicesToolTypeFilter(t *testing.T) {
+	t.Run("type is passed to the API", func(t *testing.T) {
+		fakeClient := &fakes.FakeServiceRepoClient{}
+		fakeClient.ListServicesWithResponseReturns(&client.ListServicesResponse{
+			HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+			JSON200:      &client.ServiceList{},
+		}, nil)
+
+		result, _ := callListServices(t, fakeClient, map[string]any{"type": "web_service"})
+
+		require.False(t, result.IsError)
+		require.Equal(t, 1, fakeClient.ListServicesWithResponseCallCount())
+		_, params, _ := fakeClient.ListServicesWithResponseArgsForCall(0)
+		assert.Equal(t, &[]client.ServiceType{client.WebService}, params.Type)
+	})
+
+	t.Run("an unknown type is rejected before calling the API", func(t *testing.T) {
+		fakeClient := &fakes.FakeServiceRepoClient{}
+
+		result, text := callListServices(t, fakeClient, map[string]any{"type": "worker"})
+
+		assert.True(t, result.IsError)
+		assert.Contains(t, text, "background_worker")
+		assert.Equal(t, 0, fakeClient.ListServicesWithResponseCallCount())
+	})
+}
+
+func TestListServicesToolCompactMode(t *testing.T) {
+	newFake := func() *fakes.FakeServiceRepoClient {
+		fakeClient := &fakes.FakeServiceRepoClient{}
+		fakeClient.ListServicesWithResponseReturns(&client.ListServicesResponse{
+			HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+			JSON200: &client.ServiceList{
+				{Cursor: "c1", Service: client.Service{Id: "srv-1", Name: "api", Type: client.WebService, OwnerId: "tea-test", Repo: pointers.From("https://github.com/acme/api")}},
+			},
+		}, nil)
+		return fakeClient
+	}
+
+	t.Run("compact returns only id, name and type", func(t *testing.T) {
+		result, text := callListServices(t, newFake(), map[string]any{"mode": "compact"})
+
+		require.False(t, result.IsError)
+		assert.JSONEq(t, `[{"id":"srv-1","name":"api","type":"web_service"}]`, text)
+	})
+
+	t.Run("full is the default and keeps the whole service", func(t *testing.T) {
+		result, text := callListServices(t, newFake())
+
+		require.False(t, result.IsError)
+		assert.Contains(t, text, `"ownerId":"tea-test"`)
+		assert.Contains(t, text, "github.com/acme/api")
+	})
+
+	t.Run("an unknown mode is rejected before calling the API", func(t *testing.T) {
+		fakeClient := newFake()
+
+		result, text := callListServices(t, fakeClient, map[string]any{"mode": "summary"})
+
+		assert.True(t, result.IsError)
+		assert.Contains(t, text, "full or compact")
+		assert.Equal(t, 0, fakeClient.ListServicesWithResponseCallCount())
+	})
+}
+
+func callListServices(t *testing.T, fakeClient *fakes.FakeServiceRepoClient, args ...map[string]any) (*mcp.CallToolResult, string) {
 	t.Helper()
-	result, err := listServices(NewRepo(fakeClient)).Handler(createTestContext(t, "tea-test"), mcp.CallToolRequest{})
+	request := mcp.CallToolRequest{}
+	if len(args) > 0 {
+		request.Params.Arguments = args[0]
+	}
+	result, err := listServices(NewRepo(fakeClient)).Handler(createTestContext(t, "tea-test"), request)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Len(t, result.Content, 1)

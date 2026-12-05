@@ -82,6 +82,8 @@ it can access exactly one, without saving it to the session.
 - **list_services** - List all services in your Render account
 
   - `includePreviews`: Whether to include preview services, defaults to false (boolean, optional)
+  - `type`: Return only services of this type (string, optional). Accepted values: `web_service`, `static_site`, `private_service`, `background_worker`, `cron_job`
+  - `mode`: `full` returns each service's whole configuration, `compact` returns only `id`, `name` and `type`; defaults to `full` (string, optional)
 
 - **get_service** - Get details about a specific service
 

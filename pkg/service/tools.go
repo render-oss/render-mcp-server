@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -44,10 +45,16 @@ func Tools(c *client.ClientWithResponses, opts Options) []server.ServerTool {
 	return tools
 }
 
+var serviceTypeValues = mcpserver.EnumValuesFromClientType(client.WebService, client.StaticSite, client.PrivateService, client.BackgroundWorker, client.CronJob)
+
 func listServices(serviceRepo *Repo) server.ServerTool {
 	return server.ServerTool{
 		Tool: mcp.NewTool("list_services",
-			mcp.WithDescription("List all services in your Render account"),
+			mcp.WithDescription("List all services in your Render account. "+
+				"Use mode=compact, which returns only each service's id, name and type, unless you need every service's full configuration: "+
+				"full output can be very large in workspaces with many services. "+
+				"To see one service's full configuration, find its id with mode=compact and call get_service. "+
+				"Pass type to list only the services of one type."),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
 				Title:           "List services",
 				ReadOnlyHint:    pointers.From(true),
@@ -57,6 +64,15 @@ func listServices(serviceRepo *Repo) server.ServerTool {
 			mcp.WithBoolean("includePreviews",
 				mcp.Description("Whether to include preview services in the response. Defaults to false."),
 				mcp.DefaultBool(false),
+			),
+			mcp.WithString("type",
+				mcp.Description("Return only services of this type."),
+				mcp.Enum(serviceTypeValues...),
+			),
+			mcp.WithString("mode",
+				mcp.Description("compact returns only id, name and type, and is recommended unless you need every service's full configuration. full returns each service's whole configuration. Defaults to full."),
+				mcp.Enum("full", "compact"),
+				mcp.DefaultString("full"),
 			),
 		),
 		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -68,9 +84,40 @@ func listServices(serviceRepo *Repo) server.ServerTool {
 				params.IncludePreviews = &includePreviews
 			}
 
-			response, err := serviceRepo.ListServices(ctx, params)
+			if serviceType, ok, err := validate.OptionalToolParam[string](request, "type"); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			} else if ok {
+				if !client.ServiceType(serviceType).Valid() {
+					return mcp.NewToolResultError(fmt.Sprintf("invalid type %q: must be one of %s", serviceType, strings.Join(serviceTypeValues, ", "))), nil
+				}
+				params.Type = &[]client.ServiceType{client.ServiceType(serviceType)}
+			}
+
+			mode, _, err := validate.OptionalToolParam[string](request, "mode")
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
+			}
+			if mode != "" && mode != "full" && mode != "compact" {
+				return mcp.NewToolResultError(fmt.Sprintf("invalid mode %q: must be full or compact", mode)), nil
+			}
+
+			services, err := serviceRepo.ListServices(ctx, params)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			var response any = services
+			if mode == "compact" {
+				type compactService struct {
+					Id   string             `json:"id"`
+					Name string             `json:"name"`
+					Type client.ServiceType `json:"type"`
+				}
+				compact := make([]compactService, 0, len(services))
+				for _, svc := range services {
+					compact = append(compact, compactService{Id: svc.Id, Name: svc.Name, Type: svc.Type})
+				}
+				response = compact
 			}
 
 			respJSON, err := json.Marshal(response)
