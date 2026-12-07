@@ -63,9 +63,8 @@ Every resource tool also accepts an optional `workspaceId`. After the user confi
 `list_workspaces`, pass that `workspaceId` on each related tool call. This keeps the target workspace
 explicit across MCP reconnects and transport-session changes. If `workspaceId` is omitted, the server
 temporarily falls back to the workspace selected in the current MCP session. That implicit
-session-based behavior is deprecated and is scheduled for removal. When the server runs with
-`FEATURES_ENABLED=sole-workspace`, a call with no workspace selected uses the credential's workspace if
-it can access exactly one, without saving it to the session.
+session-based behavior is deprecated and is scheduled for removal. When no workspace is selected, a
+call uses the credential's workspace if it can access exactly one, without saving it to the session.
 
 ### Projects
 

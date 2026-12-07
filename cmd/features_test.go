@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -67,7 +68,7 @@ func TestServiceSuspendFeatureGatesTools(t *testing.T) {
 		return names
 	}
 
-	for _, value := range []string{"", featureSoleWorkspace + "," + featureDurability21} {
+	for _, value := range []string{"", featureDurability21} {
 		t.Setenv(featuresEnabledEnv, value)
 		require.False(t, serviceOptions().SuspendResume, value)
 		names := registered()
@@ -92,30 +93,42 @@ func TestServiceSuspendFeatureGatesTools(t *testing.T) {
 	require.Len(t, withFeature, len(withoutFeature)+2, "the feature must add the two tools and nothing else")
 }
 
-func TestFeaturesRejectUnknownNames(t *testing.T) {
-	// Exercise the real server constructor in a child process because bad
-	// startup configuration must stop the process before it serves requests.
-	const childEnv = "FEATURES_INVALID_CONFIG_CHILD"
+func TestFeaturesIgnoreUnknownNames(t *testing.T) {
+	// Exercise the real server constructor in a child process, so a fatal log
+	// would show up as a failed exit instead of killing this test run.
+	const childEnv = "FEATURES_UNKNOWN_NAMES_CHILD"
 	if os.Getenv(childEnv) == "1" {
-		logging.SetDefault(logging.New(os.Stderr, slog.LevelError))
+		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
 		newMCPServer(nil)
+		enabled := enabledFeatures()
+		if len(enabled) != 1 || !enabled[featureDurability21] {
+			t.Fatalf("enabled features = %v, want only %s", enabled, featureDurability21)
+		}
 		return
 	}
-	t.Setenv(featuresEnabledEnv, "durability-2.1,typo")
+	t.Setenv(featuresEnabledEnv, "sole-workspace,durability-2.1,Typo")
 	executable, err := os.Executable()
 	require.NoError(t, err)
-	child := exec.Command(executable, "-test.run=^TestFeaturesRejectUnknownNames$")
+	child := exec.Command(executable, "-test.run=^TestFeaturesIgnoreUnknownNames$")
 	child.Env = append(os.Environ(), childEnv+"=1")
 	output, err := child.CombinedOutput()
-	var exitError *exec.ExitError
-	require.ErrorAs(t, err, &exitError)
-	require.Equal(t, 1, exitError.ExitCode())
-	require.NotEmpty(t, output, "invalid feature configuration must be logged at ERROR level")
-	var record map[string]any
-	require.NoError(t, json.Unmarshal(output, &record))
-	require.Equal(t, "ERROR", record["level"])
-	require.Equal(t, "unknown feature", record["msg"])
-	require.Equal(t, featuresEnabledEnv, record["env"])
-	require.Equal(t, "typo", record["feature"])
-	require.Equal(t, []any{featureDurability21, featureServiceSuspend, featureSoleWorkspace}, record["known_features"])
+	require.NoError(t, err, "unknown feature names must not stop startup:\n%s", output)
+
+	var warned []string
+	for _, line := range bytes.Split(output, []byte("\n")) {
+		var record map[string]any
+		if json.Unmarshal(line, &record) != nil {
+			continue
+		}
+		require.NotEqual(t, "ERROR", record["level"], string(line))
+		if record["msg"] != "unknown feature, ignored" {
+			continue
+		}
+		require.Equal(t, "WARN", record["level"])
+		require.Equal(t, featuresEnabledEnv, record["env"])
+		require.Equal(t, []any{featureDurability21, featureServiceSuspend}, record["known_features"])
+		warned = append(warned, record["feature"].(string))
+	}
+	// Each name is logged once, though startup reads the list more than once.
+	require.Equal(t, []string{"sole-workspace", "typo"}, warned)
 }

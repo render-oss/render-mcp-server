@@ -141,7 +141,7 @@ func TestScopeToolsUsesSoleWorkspaceWhenNoneSelected(t *testing.T) {
 		owners: map[string]*client.Owner{workspaceID: {Id: workspaceID}},
 	}
 	var handledWorkspace string
-	scopedTool := soleWorkspaceTestTool(ownerClient, true, func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	scopedTool := soleWorkspaceTestTool(ownerClient, func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		var err error
 		handledWorkspace, err = session.FromContext(ctx).GetWorkspace(ctx)
 		if err != nil {
@@ -162,17 +162,18 @@ func TestScopeToolsUsesSoleWorkspaceWhenNoneSelected(t *testing.T) {
 }
 
 func TestScopeToolsRequiresWorkspaceChoiceWithoutSoleWorkspace(t *testing.T) {
-	soleOwner := map[string]*client.Owner{"tea-only": {Id: "tea-only"}}
 	tests := []struct {
 		name        string
-		enabled     bool
 		ownerClient *fakeOwnerClient
 		listCalls   int
 	}{
-		{name: "feature disabled", ownerClient: &fakeOwnerClient{owners: soleOwner}},
 		{
-			name:    "two workspaces",
-			enabled: true,
+			name:        "no workspaces",
+			ownerClient: &fakeOwnerClient{owners: map[string]*client.Owner{}},
+			listCalls:   1,
+		},
+		{
+			name: "two workspaces",
 			ownerClient: &fakeOwnerClient{owners: map[string]*client.Owner{
 				"tea-a": {Id: "tea-a"},
 				"tea-b": {Id: "tea-b"},
@@ -181,13 +182,11 @@ func TestScopeToolsRequiresWorkspaceChoiceWithoutSoleWorkspace(t *testing.T) {
 		},
 		{
 			name:        "list fails",
-			enabled:     true,
 			ownerClient: &fakeOwnerClient{listErr: errors.New("boom")},
 			listCalls:   1,
 		},
 		{
 			name:        "owner missing from response",
-			enabled:     true,
 			ownerClient: &fakeOwnerClient{owners: map[string]*client.Owner{"tea-only": nil}},
 			listCalls:   1,
 		},
@@ -195,7 +194,7 @@ func TestScopeToolsRequiresWorkspaceChoiceWithoutSoleWorkspace(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			scopedTool := soleWorkspaceTestTool(tt.ownerClient, tt.enabled, func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			scopedTool := soleWorkspaceTestTool(tt.ownerClient, func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				_, err := session.FromContext(ctx).GetWorkspace(ctx)
 				if err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
@@ -216,9 +215,8 @@ func TestScopeToolsRequiresWorkspaceChoiceWithoutSoleWorkspace(t *testing.T) {
 	}
 }
 
-func soleWorkspaceTestTool(ownerClient *fakeOwnerClient, enabled bool, handler server.ToolHandlerFunc) server.ServerTool {
+func soleWorkspaceTestTool(ownerClient *fakeOwnerClient, handler server.ToolHandlerFunc) server.ServerTool {
 	resolver := workspace.NewResolver(ownerClient)
-	resolver.UseSoleWorkspace = enabled
 	baseTool := server.ServerTool{Tool: mcp.NewTool("workspace_sensitive_tool"), Handler: handler}
 	return workspace.ScopeTools(resolver, workspace.AddWorkspaceIDParam(baseTool)...)[0]
 }

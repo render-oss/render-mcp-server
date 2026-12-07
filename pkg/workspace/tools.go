@@ -11,6 +11,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	"github.com/render-oss/render-mcp-server/pkg/config"
+	"github.com/render-oss/render-mcp-server/pkg/logging"
 	"github.com/render-oss/render-mcp-server/pkg/pointers"
 	"github.com/render-oss/render-mcp-server/pkg/session"
 	"github.com/render-oss/render-mcp-server/pkg/validate"
@@ -60,9 +61,6 @@ type renderClient interface {
 
 type Resolver struct {
 	client renderClient
-	// UseSoleWorkspace lets calls without a workspace run in the credential's
-	// only workspace instead of failing with config.ErrNoWorkspace.
-	UseSoleWorkspace bool
 }
 
 func NewResolver(client renderClient) *Resolver {
@@ -75,10 +73,7 @@ func (r *Resolver) Resolve(ctx context.Context, request mcp.CallToolRequest) (co
 		return ctx, err
 	}
 	if !ok {
-		if r.UseSoleWorkspace {
-			return r.withSoleWorkspace(ctx), nil
-		}
-		return ctx, nil
+		return r.withSoleWorkspace(ctx), nil
 	}
 	if workspaceID == "" {
 		return ctx, fmt.Errorf("workspaceId cannot be empty")
@@ -108,16 +103,27 @@ func (r *Resolver) Resolve(ctx context.Context, request mcp.CallToolRequest) (co
 
 // withSoleWorkspace uses the credential's only workspace when the session has
 // none selected, because there is no choice for the user to confirm.
+//
+// The fallback is best effort. If the owner lookup fails, the call continues
+// without a workspace and the tool returns config.ErrNoWorkspace, which tells
+// the model to pick one with list_workspaces. That is the same result as
+// before the fallback existed, so a lookup failure never makes a call worse.
+// The failure is logged so that it stays visible.
 func (r *Resolver) withSoleWorkspace(ctx context.Context) context.Context {
 	if _, err := session.FromContext(ctx).GetWorkspace(ctx); !errors.Is(err, config.ErrNoWorkspace) {
 		return ctx
 	}
 	response, err := r.client.ListOwnersWithResponse(ctx, &client.ListOwnersParams{Limit: pointers.From(2)})
 	if err != nil {
+		logging.From(ctx).WithError(err).Warn("sole workspace fallback: listing workspaces failed")
 		return ctx
 	}
 	owners, err := client.BodyFromResponse(ctx, response.JSON200, response)
-	if err != nil || len(*owners) != 1 || (*owners)[0].Owner == nil {
+	if err != nil {
+		logging.From(ctx).WithError(err).Warn("sole workspace fallback: listing workspaces failed")
+		return ctx
+	}
+	if len(*owners) != 1 || (*owners)[0].Owner == nil {
 		return ctx
 	}
 	return session.ContextWithWorkspace(ctx, (*owners)[0].Owner.Id)

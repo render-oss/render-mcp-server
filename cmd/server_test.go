@@ -858,6 +858,12 @@ func TestBlueprintWorkspaceResolutionOverHTTP(t *testing.T) {
 				blueprintReply := jsonReply(t, http.StatusOK, existing)
 				mux := http.NewServeMux()
 				mux.HandleFunc("GET /v1/blueprints/"+existing.Id, blueprintReply)
+				// With more than one reachable workspace there is no sole
+				// workspace to fall back to, so the caller must choose.
+				mux.HandleFunc("GET /v1/owners", jsonReply(t, http.StatusOK, []client.OwnerWithCursor{
+					{Owner: &client.Owner{Id: "tea-blueprints"}},
+					{Owner: &client.Owner{Id: "tea-other"}},
+				}))
 				httpTransport := newHTTPTransportWithAPIMux(t, mux)
 
 				sessionID := initializeHTTPSession(t, httpTransport)
@@ -1072,6 +1078,12 @@ func TestSuspendAndResumeServiceOverHTTP(t *testing.T) {
 				Id: id, Name: "Workspace", Type: client.OwnerTypeTeam,
 			}))
 		}
+		// Two reachable workspaces, so a call without one gets no sole
+		// workspace fallback and must still choose.
+		mux.HandleFunc("GET /v1/owners", jsonReply(t, http.StatusOK, []client.OwnerWithCursor{
+			{Owner: &client.Owner{Id: workspaceID}},
+			{Owner: &client.Owner{Id: "tea-intruder"}},
+		}))
 		mux.HandleFunc("GET /v1/services/"+serviceID, jsonReply(t, http.StatusOK, svc))
 		mux.HandleFunc("POST /v1/services/"+serviceID+"/suspend", func(w http.ResponseWriter, _ *http.Request) {
 			suspends.Add(1)

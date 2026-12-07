@@ -4,6 +4,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/render-oss/render-mcp-server/pkg/logging"
 	"github.com/render-oss/render-mcp-server/pkg/service"
@@ -16,13 +17,18 @@ const featuresEnabledEnv = "FEATURES_ENABLED"
 const (
 	featureDurability21   = "durability-2.1"
 	featureServiceSuspend = "service-suspend"
-	featureSoleWorkspace  = "sole-workspace"
 )
 
-var knownFeatures = []string{featureDurability21, featureServiceSuspend, featureSoleWorkspace}
+var knownFeatures = []string{featureDurability21, featureServiceSuspend}
+
+// warnedUnknownFeatures holds the unknown names already logged, so each is
+// logged once even though enabledFeatures runs once per feature group.
+var warnedUnknownFeatures sync.Map
 
 // enabledFeatures reads the comma-separated FEATURES_ENABLED list. An unknown
-// name stops startup rather than silently leaving a feature off.
+// name is logged as a warning and ignored, so FEATURES_ENABLED never stops
+// startup. This lets a deployment keep the name of a flag that has been
+// removed, such as sole-workspace, until its config is cleaned up.
 func enabledFeatures() map[string]bool {
 	enabled := map[string]bool{}
 	for _, name := range strings.Split(os.Getenv(featuresEnabledEnv), ",") {
@@ -31,20 +37,17 @@ func enabledFeatures() map[string]bool {
 			continue
 		}
 		if !slices.Contains(knownFeatures, name) {
-			logging.Fatal("unknown feature",
-				logging.OneOffField("env", featuresEnabledEnv),
-				logging.OneOffField("feature", name),
-				logging.OneOffField("known_features", knownFeatures),
-			)
+			if _, warned := warnedUnknownFeatures.LoadOrStore(name, true); !warned {
+				logging.Warn("unknown feature, ignored",
+					logging.OneOffField("env", featuresEnabledEnv),
+					logging.OneOffField("feature", name),
+					logging.OneOffField("known_features", knownFeatures),
+				)
+			}
+			continue
 		}
 		enabled[name] = true
 	}
-	return enabled
-}
-
-func soleWorkspaceEnabled() bool {
-	enabled := enabledFeatures()[featureSoleWorkspace]
-	logging.Info("Sole workspace fallback", logging.OneOffField("enabled", enabled))
 	return enabled
 }
 
