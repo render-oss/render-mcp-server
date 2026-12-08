@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/render-oss/render-mcp-server/pkg/logging"
+	"github.com/render-oss/render-mcp-server/pkg/postgres"
 	"github.com/stretchr/testify/require"
 )
 
@@ -131,4 +132,80 @@ func TestFeaturesIgnoreUnknownNames(t *testing.T) {
 	}
 	// Each name is logged once, though startup reads the list more than once.
 	require.Equal(t, []string{"sole-workspace", "typo"}, warned)
+}
+
+func TestPostgresEgressAtStartup(t *testing.T) {
+	// Build the server in a child process, so a fatal log is a failed exit instead of the end of this test run.
+	const childEnv = "POSTGRES_EGRESS_CHILD"
+	if os.Getenv(childEnv) == "1" {
+		logging.SetDefault(logging.New(os.Stderr, slog.LevelInfo))
+		newMCPServer(nil)
+		return
+	}
+
+	tests := []struct {
+		name      string
+		value     string
+		wantExit  bool
+		wantLevel string
+		wantMsg   string
+		wantField string
+		wantValue string
+	}{
+		{
+			name:      "address list is logged",
+			value:     "192.0.2.1, 192.0.2.2",
+			wantLevel: "INFO",
+			wantMsg:   "Postgres egress IP addresses",
+			wantField: "addresses",
+			wantValue: "192.0.2.1, 192.0.2.2",
+		},
+		{
+			name:      "empty value is logged as unknown",
+			value:     "",
+			wantLevel: "INFO",
+			wantMsg:   "Postgres egress IP addresses",
+			wantField: "addresses",
+			wantValue: "unknown",
+		},
+		{
+			name:      "value that is not an address list stops startup",
+			value:     "192.0.2.1,not-an-ip",
+			wantExit:  true,
+			wantLevel: "ERROR",
+			wantMsg:   "Postgres egress configuration",
+			wantField: "error",
+			wantValue: `MCP_EGRESS_IPS: "not-an-ip" is not an IP address`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			executable, err := os.Executable()
+			require.NoError(t, err)
+			child := exec.Command(executable, "-test.run=^TestPostgresEgressAtStartup$")
+			child.Env = append(os.Environ(), childEnv+"=1", postgres.EgressIPsEnv+"="+tt.value)
+			output, err := child.CombinedOutput()
+			if tt.wantExit {
+				var exitErr *exec.ExitError
+				require.ErrorAs(t, err, &exitErr, "startup must stop:\n%s", output)
+				require.Equal(t, 1, exitErr.ExitCode(), "want a logged fatal error, not a panic:\n%s", output)
+			} else {
+				require.NoError(t, err, "startup must not stop:\n%s", output)
+			}
+
+			var logged []string
+			for _, line := range bytes.Split(output, []byte("\n")) {
+				var record map[string]any
+				if json.Unmarshal(line, &record) != nil || record["msg"] != tt.wantMsg {
+					continue
+				}
+				require.Equal(t, tt.wantLevel, record["level"])
+				value, _ := record[tt.wantField].(string)
+				logged = append(logged, value)
+			}
+			require.Len(t, logged, 1, "want one %q line:\n%s", tt.wantMsg, output)
+			require.Contains(t, logged[0], tt.wantValue)
+		})
+	}
 }

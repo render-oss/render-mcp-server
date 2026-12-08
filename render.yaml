@@ -23,6 +23,9 @@ services:
   # Slack incoming webhook for the submit_feedback tool. Unset disables the tool.
   - key: FEEDBACK_SLACK_WEBHOOK_URL
     sync: false
+  # The service's outbound IP addresses, comma-separated. Unset keeps the generic IP allowlist hint.
+  - key: MCP_EGRESS_IPS
+    sync: false
   - key: REDIS_URL
     fromService:
       name: mcp-kv

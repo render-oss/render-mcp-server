@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,7 +151,7 @@ func TestQueryPostgresToolDoesNotFallBackToPlaintext(t *testing.T) {
 
 			request := mcp.CallToolRequest{}
 			request.Params.Arguments = map[string]any{"postgresId": "dpg-123", "sql": "SELECT 1"}
-			result, err := queryPostgres(NewRepo(fakeClient)).Handler(ctx, request)
+			result, err := queryPostgres(NewRepo(fakeClient), unknownEgress{}).Handler(ctx, request)
 			require.NoError(t, listener.Close())
 			require.Equal(t, []pgproto3.FrontendMessage{&pgproto3.SSLRequest{}}, <-startupMessages)
 			require.NoError(t, err)
@@ -177,37 +178,88 @@ func TestParseExternalPostgresConfigPreservesTLSVerification(t *testing.T) {
 }
 
 func TestQueryPostgresToolIPAllowList(t *testing.T) {
+	const (
+		blocked    = "This database blocks all external connections because its IP allowlist is empty, so this tool can't reach it. "
+		restricted = "This database only accepts external connections from IP addresses on its allowlist, " +
+			"which may not include the address this MCP server connects from. "
+	)
 	office := client.CidrBlockAndDescription{CidrBlock: "203.0.113.0/24", Description: "office"}
 	anyIP := client.CidrBlockAndDescription{CidrBlock: "0.0.0.0/0", Description: "everywhere"}
+	three := egressFrom(t, "192.0.2.1", "192.0.2.2", "198.51.100.7")
 
 	tests := []struct {
 		name        string
+		egress      Egress
 		ipAllowList []client.CidrBlockAndDescription
 		wantConnect bool
-		wantHint    bool
+		// wantText is the whole result without a connection, and the text after the connection error with one.
+		wantText string
 	}{
 		{
 			name:        "empty allowlist skips the connection",
+			egress:      unknownEgress{},
 			ipAllowList: []client.CidrBlockAndDescription{},
+			wantText:    blocked + unknownEgressAdvice,
 		},
 		{
 			name:        "missing allowlist skips the connection",
+			egress:      unknownEgress{},
 			ipAllowList: nil,
+			wantText:    blocked + unknownEgressAdvice,
 		},
 		{
 			name:        "restricted allowlist explains a failed connection",
+			egress:      unknownEgress{},
 			ipAllowList: []client.CidrBlockAndDescription{office},
 			wantConnect: true,
-			wantHint:    true,
+			wantText:    restricted + unknownEgressAdvice,
+		},
+		{
+			name:        "nil egress falls back to unknown egress advice",
+			egress:      nil,
+			ipAllowList: []client.CidrBlockAndDescription{office},
+			wantConnect: true,
+			wantText:    restricted + unknownEgressAdvice,
 		},
 		{
 			name:        "open allowlist reports the connection error alone",
+			egress:      unknownEgress{},
 			ipAllowList: []client.CidrBlockAndDescription{anyIP},
 			wantConnect: true,
 		},
 		{
 			name:        "open entry among others reports the connection error alone",
+			egress:      unknownEgress{},
 			ipAllowList: []client.CidrBlockAndDescription{office, anyIP},
+			wantConnect: true,
+		},
+		{
+			name:        "empty allowlist names every egress address and skips the connection",
+			egress:      three,
+			ipAllowList: []client.CidrBlockAndDescription{},
+			wantText: blocked + fixedEgressAdvicePrefix +
+				"192.0.2.1/32, 192.0.2.2/32, 198.51.100.7/32" + fixedEgressAdviceSuffix,
+		},
+		{
+			name:        "allowlist covering no egress address names all of them",
+			egress:      three,
+			ipAllowList: []client.CidrBlockAndDescription{office},
+			wantConnect: true,
+			wantText: restricted + fixedEgressAdvicePrefix +
+				"192.0.2.1/32, 192.0.2.2/32, 198.51.100.7/32" + fixedEgressAdviceSuffix,
+		},
+		{
+			name:        "allowlist covering one egress address names the other two",
+			egress:      three,
+			ipAllowList: []client.CidrBlockAndDescription{office, {CidrBlock: "192.0.2.2/32"}},
+			wantConnect: true,
+			wantText: restricted + fixedEgressAdvicePrefix +
+				"192.0.2.1/32, 198.51.100.7/32" + fixedEgressAdviceSuffix,
+		},
+		{
+			name:        "allowlist covering every egress address reports the connection error alone",
+			egress:      three,
+			ipAllowList: []client.CidrBlockAndDescription{{CidrBlock: "192.0.2.0/24"}, {CidrBlock: "198.51.100.7/32"}},
 			wantConnect: true,
 		},
 	}
@@ -227,7 +279,7 @@ func TestQueryPostgresToolIPAllowList(t *testing.T) {
 			request := mcp.CallToolRequest{}
 			request.Params.Arguments = map[string]any{"postgresId": "dpg-123", "sql": "SELECT 1"}
 
-			result, err := queryPostgres(NewRepo(fakeClient)).Handler(createTestContext(t, "own-123"), request)
+			result, err := queryPostgres(NewRepo(fakeClient), tt.egress).Handler(createTestContext(t, "own-123"), request)
 			require.NoError(t, err)
 			require.True(t, result.IsError)
 			require.NotEmpty(t, result.Content)
@@ -236,15 +288,16 @@ func TestQueryPostgresToolIPAllowList(t *testing.T) {
 			text := content.Text
 
 			if !tt.wantConnect {
-				assert.Equal(t, externalAccessBlockedMessage, text)
+				assert.Equal(t, tt.wantText, text)
 				assert.Zero(t, fakeClient.RetrievePostgresConnectionInfoWithResponseCallCount())
 				return
 			}
 			assert.Equal(t, 1, fakeClient.RetrievePostgresConnectionInfoWithResponseCallCount())
-			assert.Contains(t, text, "Error connecting to database")
-			if tt.wantHint {
-				assert.Contains(t, text, ipRestrictedHint)
-			} else {
+			connectError, advice, hasAdvice := strings.Cut(text, "\n\n")
+			assert.True(t, strings.HasPrefix(connectError, "Error connecting to database: "), connectError)
+			assert.Equal(t, tt.wantText != "", hasAdvice)
+			assert.Equal(t, tt.wantText, advice)
+			if tt.wantText == "" {
 				assert.NotContains(t, text, "allowlist")
 			}
 		})

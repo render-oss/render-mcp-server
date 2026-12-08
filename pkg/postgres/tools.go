@@ -20,14 +20,14 @@ import (
 	"github.com/render-oss/render-mcp-server/pkg/validate"
 )
 
-func Tools(c *client.ClientWithResponses) []server.ServerTool {
+func Tools(c *client.ClientWithResponses, egress Egress) []server.ServerTool {
 	postgresRepo := NewRepo(c)
 
 	return []server.ServerTool{
 		listPostgresInstances(postgresRepo),
 		getPostgres(postgresRepo),
 		createPostgres(postgresRepo),
-		queryPostgres(postgresRepo),
+		queryPostgres(postgresRepo, egress),
 	}
 }
 
@@ -204,7 +204,10 @@ func createPostgres(postgresRepo *Repo) server.ServerTool {
 	}
 }
 
-func queryPostgres(postgresRepo *Repo) server.ServerTool {
+func queryPostgres(postgresRepo *Repo, egress Egress) server.ServerTool {
+	if egress == nil {
+		egress = unknownEgress{}
+	}
 	return server.ServerTool{
 		Tool: mcp.NewTool("query_render_postgres",
 			mcp.WithDescription("Run a read-only SQL query against a Render-hosted Postgres database. "+
@@ -242,7 +245,7 @@ func queryPostgres(postgresRepo *Repo) server.ServerTool {
 			}
 			// An empty allowlist blocks every external connection, so don't try.
 			if len(postgres.IpAllowList) == 0 {
-				return mcp.NewToolResultError(externalAccessBlockedMessage), nil
+				return mcp.NewToolResultError(externalAccessBlocked + " " + egress.allowlistAdvice(postgres.IpAllowList)), nil
 			}
 
 			connectionInfo, err := postgresRepo.GetPostgresConnectionInfo(ctx, postgresId)
@@ -256,7 +259,7 @@ func queryPostgres(postgresRepo *Repo) server.ServerTool {
 			}
 			conn, err := pgx.ConnectConfig(ctx, config)
 			if err != nil {
-				return connectErrorResult(err, postgres.IpAllowList), nil
+				return connectErrorResult(err, egress.allowlistAdvice(postgres.IpAllowList)), nil
 			}
 			defer conn.Close(ctx)
 
@@ -405,22 +408,16 @@ func truncatedResultMessage(rowCount int) string {
 }
 
 const (
-	allowlistAdvice = "To query it, add the IP address you connect from to the database's IP allowlist " +
-		"in the Networking section of its page in the Render Dashboard. " +
-		"If you're using the hosted Render MCP server, it doesn't have IP addresses you can allowlist yet, " +
-		"so run the Render MCP server locally instead."
-	externalAccessBlockedMessage = "This database blocks all external connections because its IP allowlist is empty, " +
-		"so this tool can't reach it. " + allowlistAdvice
-	ipRestrictedHint = "This database only accepts external connections from IP addresses on its allowlist, " +
-		"which may not include the address this MCP server connects from. " + allowlistAdvice
+	externalAccessBlocked = "This database blocks all external connections because its IP allowlist is empty, " +
+		"so this tool can't reach it."
+	ipRestricted = "This database only accepts external connections from IP addresses on its allowlist, " +
+		"which may not include the address this MCP server connects from."
 )
 
-// connectErrorResult reports a failed connection, adding allowlist advice unless the database accepts any IP.
-func connectErrorResult(err error, allowList []client.CidrBlockAndDescription) *mcp.CallToolResult {
-	for _, block := range allowList {
-		if block.CidrBlock == "0.0.0.0/0" {
-			return mcp.NewToolResultErrorFromErr("Error connecting to database", err)
-		}
+// connectErrorResult reports a failed connection, followed by the allowlist advice when there is any.
+func connectErrorResult(err error, allowlistAdvice string) *mcp.CallToolResult {
+	if allowlistAdvice == "" {
+		return mcp.NewToolResultErrorFromErr("Error connecting to database", err)
 	}
-	return mcp.NewToolResultError(fmt.Sprintf("Error connecting to database: %v\n\n%s", err, ipRestrictedHint))
+	return mcp.NewToolResultError(fmt.Sprintf("Error connecting to database: %v\n\n%s %s", err, ipRestricted, allowlistAdvice))
 }

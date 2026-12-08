@@ -321,7 +321,7 @@ call uses the credential's workspace if it can access exactly one, without savin
   - `postgresId`: The ID of the Postgres instance to query (string, required)
   - `sql`: The SQL query to run (string, required)
 
-  The tool requires TLS when connecting over the database's external URL. The database's IP allowlist applies. If the allowlist is empty, the tool reports that external connections are blocked instead of trying to connect. The hosted MCP server doesn't have IP addresses you can allowlist yet; to query an IP-restricted database, run the MCP server locally and add your IP address to the allowlist.
+  The tool requires TLS when connecting over the database's external URL. The database's IP allowlist applies. If the allowlist is empty, the tool reports that external connections are blocked instead of trying to connect. When a connection fails and the allowlist may not cover the server, the error says what to add to the allowlist. If the server runs with `MCP_EGRESS_IPS` set to the comma-separated IP addresses it connects from, the error lists the addresses the allowlist doesn't cover, and adds nothing when it covers them all. The hosted MCP server sets `MCP_EGRESS_IPS`. Without it, the error asks you to add the address the server connects from, which is your public IP address when you run the server locally.
 
 - **list_postgres_instances** - List all PostgreSQL databases in your Render account
 

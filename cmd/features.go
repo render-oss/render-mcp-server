@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/render-oss/render-mcp-server/pkg/logging"
+	"github.com/render-oss/render-mcp-server/pkg/postgres"
 	"github.com/render-oss/render-mcp-server/pkg/service"
 	"github.com/render-oss/render-mcp-server/pkg/workflow"
 )
@@ -63,4 +64,14 @@ func workflowOptions() workflow.Options {
 	opts := workflow.Options{Durability21: enabledFeatures()[featureDurability21]}
 	logging.Info("Workflows Durability 2.1", logging.OneOffField("enabled", opts.Durability21))
 	return opts
+}
+
+// postgresEgress reads MCP_EGRESS_IPS and stops startup on a value it can't use.
+func postgresEgress() postgres.Egress {
+	egress, err := postgres.EgressFromEnv()
+	if err != nil {
+		logging.WithError(err).Fatal("Postgres egress configuration")
+	}
+	logging.Info("Postgres egress IP addresses", logging.OneOffField("addresses", egress.String()))
+	return egress
 }

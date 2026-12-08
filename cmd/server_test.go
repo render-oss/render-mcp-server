@@ -32,6 +32,7 @@ import (
 	"github.com/render-oss/render-mcp-server/pkg/feedback"
 	"github.com/render-oss/render-mcp-server/pkg/logging"
 	"github.com/render-oss/render-mcp-server/pkg/oauth"
+	"github.com/render-oss/render-mcp-server/pkg/postgres"
 	"github.com/render-oss/render-mcp-server/pkg/session"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -487,6 +488,7 @@ func TestNewHTTPMux_OpenAIChallenge(t *testing.T) {
 func TestHTTPQueryPostgresExplainsIPAllowList(t *testing.T) {
 	tests := []struct {
 		name                    string
+		egressIPs               string
 		ipAllowList             string
 		wantMessage             string
 		wantConnectionInfoCalls int
@@ -500,13 +502,21 @@ func TestHTTPQueryPostgresExplainsIPAllowList(t *testing.T) {
 		{
 			name:                    "restricted allowlist explains a failed connection",
 			ipAllowList:             `[{"cidrBlock":"203.0.113.0/24","description":"office"}]`,
-			wantMessage:             "only accepts external connections from IP addresses on its allowlist",
+			wantMessage:             "which may not include the address this MCP server connects from. To query it, add the IP address",
+			wantConnectionInfoCalls: 1,
+		},
+		{
+			name:                    "MCP_EGRESS_IPS addresses missing from the allowlist are named",
+			egressIPs:               "192.0.2.1,192.0.2.2",
+			ipAllowList:             `[{"cidrBlock":"192.0.2.2/32","description":"mcp"}]`,
+			wantMessage:             "Render Dashboard: 192.0.2.1/32.",
 			wantConnectionInfoCalls: 1,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(postgres.EgressIPsEnv, tt.egressIPs)
 			// A port nothing listens on, so the connection is refused.
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
