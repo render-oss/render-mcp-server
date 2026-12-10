@@ -321,7 +321,24 @@ call uses the credential's workspace if it can access exactly one, without savin
   - `postgresId`: The ID of the Postgres instance to query (string, required)
   - `sql`: The SQL query to run (string, required)
 
-  The tool requires TLS when connecting over the database's external URL. The database's IP allowlist applies. If the allowlist is empty, the tool reports that external connections are blocked instead of trying to connect. When a connection fails and the allowlist may not cover the server, the error says what to add to the allowlist. If the server runs with `MCP_EGRESS_IPS` set to the comma-separated IP addresses it connects from, the error lists the addresses the allowlist doesn't cover, and adds nothing when it covers them all. The hosted MCP server sets `MCP_EGRESS_IPS`. Without it, the error asks you to add the address the server connects from, which is your public IP address when you run the server locally.
+  How the tool connects:
+
+  - It reads the database's connection details from the Render API with the caller's own API key or OAuth token. If the API refuses that credential for the database, the tool stops before it connects.
+  - It connects over the database's external URL and requires TLS encryption. It opens a new connection for each query and closes it afterwards.
+  - It runs the query in a read-only transaction as the user in the connection details, and returns up to 5 MB of rows to the MCP client.
+  - The database's IP allowlist applies. If the allowlist is empty, the tool reports that external connections are blocked instead of trying to connect.
+
+  When a connection fails and the allowlist may not cover the server, the error says what to add to the allowlist. If the server runs with `MCP_EGRESS_IPS` set to the comma-separated IP addresses it connects from, the error lists the addresses the allowlist doesn't cover, and adds nothing when it covers them all. Without it, the error asks you to add the address the server connects from, which is your public IP address when you run the server locally.
+
+  On the hosted server (`mcp.render.com`):
+
+  - The server sets `MCP_EGRESS_IPS`. It connects from a fixed set of IP addresses that all of its users share, and the error lists the ones your allowlist is missing. The set can change, so take the addresses from the error.
+  - The server is outside your workspace's private network, so its connections reach the database over the public internet.
+  - Through the hosted server, a caller still needs a Render credential that can read the database, so allowing its addresses doesn't let other workspaces' users query it. It does let anyone who holds such a credential run read-only queries from any network.
+  - The server runs in one region. It connects to a database in another region from that region.
+  - To keep the hosted server out, make sure no allowlist entry covers its addresses. An entry such as `0.0.0.0/0` covers them. You can run the server on your own machine instead and allow your own IP address.
+
+  No tool edits an IP allowlist directly. The Blueprint tools apply what a Blueprint file declares, and that file can set a database's `ipAllowList`.
 
 - **list_postgres_instances** - List all PostgreSQL databases in your Render account
 

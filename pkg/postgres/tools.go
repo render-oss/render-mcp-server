@@ -204,6 +204,7 @@ func createPostgres(postgresRepo *Repo) server.ServerTool {
 	}
 }
 
+// queryPostgres runs SQL over the database's external URL, the database's IP allowlist should have this servers address for proper functioning.
 func queryPostgres(postgresRepo *Repo, egress Egress) server.ServerTool {
 	if egress == nil {
 		egress = unknownEgress{}
