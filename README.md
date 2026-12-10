@@ -319,12 +319,13 @@ call uses the credential's workspace if it can access exactly one, without savin
 - **query_render_postgres** - Run a read-only SQL query against a Render-hosted Postgres database
 
   - `postgresId`: The ID of the Postgres instance to query (string, required)
-  - `sql`: The SQL query to run (string, required)
+  - `sql`: The SQL query to run, as one statement (string, required)
 
   How the tool connects:
 
   - It reads the database's connection details from the Render API with the caller's own API key or OAuth token. If the API refuses that credential for the database, the tool stops before it connects.
-  - It connects over the database's external URL and requires TLS encryption. It opens a new connection for each query and closes it afterwards.
+  - It connects over the database's external URL with TLS. Before it sends the database credentials, it verifies the server's certificate and hostname against the system's root certificates. If verification fails, it stops without sending them.
+  - It opens a new connection for each query and closes it afterwards.
   - It runs the query in a read-only transaction as the user in the connection details, and returns up to 5 MB of rows to the MCP client.
   - The database's IP allowlist applies. If the allowlist is empty, the tool reports that external connections are blocked instead of trying to connect.
 

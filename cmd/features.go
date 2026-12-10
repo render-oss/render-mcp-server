@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"crypto/x509"
 	"os"
 	"slices"
 	"strings"
@@ -74,4 +75,13 @@ func postgresEgress() postgres.Egress {
 	}
 	logging.Info("Postgres egress IP addresses", logging.OneOffField("addresses", egress.String()))
 	return egress
+}
+
+// postgresRoots loads the system's root certificates, which query_render_postgres verifies database servers against, and stops startup if loading fails.
+func postgresRoots() *x509.CertPool {
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		logging.WithError(err).Fatal("System root certificates")
+	}
+	return roots
 }

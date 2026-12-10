@@ -257,7 +257,7 @@ func buildWorkspaceScopedTools(c *client.ClientWithResponses) []server.ServerToo
 	tools = append(tools, service.Tools(c, serviceOptions())...)
 	tools = append(tools, deploy.Tools(c)...)
 	tools = append(tools, event.Tools(c)...)
-	tools = append(tools, postgres.Tools(c, postgresEgress())...)
+	tools = append(tools, postgres.Tools(c, postgresEgress(), postgresRoots())...)
 	tools = append(tools, keyvalue.Tools(c)...)
 	tools = append(tools, logs.Tools(c)...)
 	tools = append(tools, metrics.Tools(c)...)

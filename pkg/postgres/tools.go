@@ -2,10 +2,11 @@ package postgres
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"slices"
 
 	"github.com/jackc/pgx/v5"
@@ -14,20 +15,22 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	pgclient "github.com/render-oss/render-mcp-server/pkg/client/postgres"
+	"github.com/render-oss/render-mcp-server/pkg/logging"
 	"github.com/render-oss/render-mcp-server/pkg/mcpserver"
 	"github.com/render-oss/render-mcp-server/pkg/pointers"
 	"github.com/render-oss/render-mcp-server/pkg/session"
 	"github.com/render-oss/render-mcp-server/pkg/validate"
 )
 
-func Tools(c *client.ClientWithResponses, egress Egress) []server.ServerTool {
+// Tools returns the Postgres tools. query_render_postgres verifies database servers' certificates against roots.
+func Tools(c *client.ClientWithResponses, egress Egress, roots *x509.CertPool) []server.ServerTool {
 	postgresRepo := NewRepo(c)
 
 	return []server.ServerTool{
 		listPostgresInstances(postgresRepo),
 		getPostgres(postgresRepo),
 		createPostgres(postgresRepo),
-		queryPostgres(postgresRepo, egress),
+		queryPostgres(postgresRepo, egress, roots),
 	}
 }
 
@@ -204,8 +207,8 @@ func createPostgres(postgresRepo *Repo) server.ServerTool {
 	}
 }
 
-// queryPostgres runs SQL over the database's external URL, the database's IP allowlist should have this servers address for proper functioning.
-func queryPostgres(postgresRepo *Repo, egress Egress) server.ServerTool {
+// queryPostgres runs SQL over the database's external URL, the database's IP allowlist should have this server's address for proper functioning.
+func queryPostgres(postgresRepo *Repo, egress Egress, roots *x509.CertPool) server.ServerTool {
 	if egress == nil {
 		egress = unknownEgress{}
 	}
@@ -226,7 +229,7 @@ func queryPostgres(postgresRepo *Repo, egress Egress) server.ServerTool {
 			),
 			mcp.WithString("sql",
 				mcp.Required(),
-				mcp.Description("The SQL query to run. Note that the query will be wrapped in a read-only transaction."),
+				mcp.Description("The SQL query to run, as one statement. It runs in a read-only transaction."),
 			),
 		),
 		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -254,13 +257,13 @@ func queryPostgres(postgresRepo *Repo, egress Egress) server.ServerTool {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
 
-			config, err := parseExternalPostgresConfig(connectionInfo.ExternalConnectionString)
+			config, err := parseExternalPostgresConfig(connectionInfo.ExternalConnectionString, roots)
 			if err != nil {
 				return mcp.NewToolResultErrorFromErr("Error parsing connection string", err), nil
 			}
 			conn, err := pgx.ConnectConfig(ctx, config)
 			if err != nil {
-				return connectErrorResult(err, egress.allowlistAdvice(postgres.IpAllowList)), nil
+				return connectErrorResult(ctx, postgresId, err, egress.allowlistAdvice(postgres.IpAllowList)), nil
 			}
 			defer conn.Close(ctx)
 
@@ -306,34 +309,41 @@ func queryPostgres(postgresRepo *Repo, egress Egress) server.ServerTool {
 	}
 }
 
-func parseExternalPostgresConfig(connectionString string) (*pgx.ConnConfig, error) {
+// errInvalidConnectionString never quotes the connection string, which holds the database password.
+var errInvalidConnectionString = errors.New("invalid external Postgres connection string")
+
+// parseExternalPostgresConfig returns a config that makes one attempt per host and port, over TLS, and verifies the server's certificate against roots for that host's name.
+func parseExternalPostgresConfig(connectionString string, roots *x509.CertPool) (*pgx.ConnConfig, error) {
 	config, err := pgx.ParseConfig(connectionString)
 	if err != nil {
-		return nil, err
-	}
-	if config.TLSConfig == nil {
-		// An effective sslmode of allow or disable starts with plaintext.
-		connectionURL, err := url.Parse(connectionString)
-		if err != nil || (connectionURL.Scheme != "postgres" && connectionURL.Scheme != "postgresql") {
-			return nil, errors.New("invalid external Postgres connection URL")
-		}
-		if connectionURL.RawQuery != "" {
-			connectionURL.RawQuery += "&"
-		}
-		connectionURL.RawQuery += "sslmode=require"
-		config, err = pgx.ParseConfig(connectionURL.String())
-		if err != nil {
-			return nil, err
-		}
-		if config.TLSConfig == nil {
-			return nil, errors.New("external Postgres connections require TLS")
-		}
+		return nil, errInvalidConnectionString
 	}
 
-	// Keep pgx's TLS settings and alternate hosts, and exclude plaintext attempts.
-	config.Fallbacks = slices.DeleteFunc(config.Fallbacks, func(fallback *pgconn.FallbackConfig) bool {
-		return fallback.TLSConfig == nil
-	})
+	// For some sslmode values pgx plans a plaintext or unverified attempt, so the plan is rebuilt instead of trusted.
+	planned := append([]*pgconn.FallbackConfig{{Host: config.Host, Port: config.Port}}, config.Fallbacks...)
+	var attempts []*pgconn.FallbackConfig
+	for _, attempt := range planned {
+		// A Unix socket or empty host has no hostname to verify a certificate against.
+		if network, _ := pgconn.NetworkAddress(attempt.Host, attempt.Port); network != "tcp" || attempt.Host == "" {
+			return nil, errInvalidConnectionString
+		}
+		sameAddress := func(seen *pgconn.FallbackConfig) bool { return seen.Host == attempt.Host && seen.Port == attempt.Port }
+		if slices.ContainsFunc(attempts, sameAddress) {
+			continue
+		}
+		attempts = append(attempts, &pgconn.FallbackConfig{
+			Host:      attempt.Host,
+			Port:      attempt.Port,
+			TLSConfig: &tls.Config{ServerName: attempt.Host, RootCAs: roots},
+		})
+	}
+	config.TLSConfig = attempts[0].TLSConfig
+	config.Fallbacks = attempts[1:]
+	// Direct negotiation needs an ALPN protocol that the TLS configs above don't offer.
+	config.SSLNegotiation = "postgres"
+
+	// The simple protocol runs every statement in a query string, so one of them could end the read-only transaction.
+	config.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
 	return config, nil
 }
 
@@ -411,14 +421,42 @@ func truncatedResultMessage(rowCount int) string {
 const (
 	externalAccessBlocked = "This database blocks all external connections because its IP allowlist is empty, " +
 		"so this tool can't reach it."
+	certificateNotVerified = "The database server's TLS certificate could not be verified, so no credentials or query were sent. " +
+		"Do not retry; changing the IP allowlist won't help. " +
+		"If you run this MCP server yourself, update the root certificates on its machine. Otherwise report this to Render support."
 	ipRestricted = "This database only accepts external connections from IP addresses on its allowlist, " +
 		"which may not include the address this MCP server connects from."
 )
 
-// connectErrorResult reports a failed connection, followed by the allowlist advice when there is any.
-func connectErrorResult(err error, allowlistAdvice string) *mcp.CallToolResult {
+// connectErrorResult reports a failed connection. A certificate that failed verification is logged and gets its own message; any other error is followed by the allowlist advice when there is some.
+func connectErrorResult(ctx context.Context, postgresID string, err error, allowlistAdvice string) *mcp.CallToolResult {
+	var certificateErr *tls.CertificateVerificationError
+	if errors.As(err, &certificateErr) {
+		logging.From(ctx).WithError(certificateErr).Warn(
+			"Postgres TLS certificate verification failed",
+			logging.OneOffField("postgres_id", postgresID),
+		)
+		return mcp.NewToolResultError(certificateNotVerified + " Reason: " + certificateFault(certificateErr))
+	}
 	if allowlistAdvice == "" {
 		return mcp.NewToolResultErrorFromErr("Error connecting to database", err)
 	}
 	return mcp.NewToolResultError(fmt.Sprintf("Error connecting to database: %v\n\n%s %s", err, ipRestricted, allowlistAdvice))
+}
+
+// certificateFault says why verification failed in fixed words, because the error's own text quotes the unverified certificate.
+func certificateFault(err *tls.CertificateVerificationError) string {
+	var hostnameErr x509.HostnameError
+	var authorityErr x509.UnknownAuthorityError
+	var invalidErr x509.CertificateInvalidError
+	switch {
+	case errors.As(err, &hostnameErr):
+		return "the certificate is for a different host."
+	case errors.As(err, &authorityErr):
+		return "the certificate isn't signed by a trusted authority."
+	case errors.As(err, &invalidErr):
+		return "the certificate has expired or is otherwise invalid."
+	default:
+		return "the certificate failed verification."
+	}
 }

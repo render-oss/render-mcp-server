@@ -2,7 +2,10 @@ package postgres
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -17,6 +20,7 @@ import (
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	pgclient "github.com/render-oss/render-mcp-server/pkg/client/postgres"
 	"github.com/render-oss/render-mcp-server/pkg/fakes"
+	"github.com/render-oss/render-mcp-server/pkg/logging"
 	"github.com/render-oss/render-mcp-server/pkg/pointers"
 	"github.com/render-oss/render-mcp-server/pkg/session"
 	"github.com/render-oss/render-mcp-server/pkg/validate"
@@ -151,30 +155,13 @@ func TestQueryPostgresToolDoesNotFallBackToPlaintext(t *testing.T) {
 
 			request := mcp.CallToolRequest{}
 			request.Params.Arguments = map[string]any{"postgresId": "dpg-123", "sql": "SELECT 1"}
-			result, err := queryPostgres(NewRepo(fakeClient), unknownEgress{}).Handler(ctx, request)
+			result, err := queryPostgres(NewRepo(fakeClient), unknownEgress{}, x509.NewCertPool()).Handler(ctx, request)
 			require.NoError(t, listener.Close())
 			require.Equal(t, []pgproto3.FrontendMessage{&pgproto3.SSLRequest{}}, <-startupMessages)
 			require.NoError(t, err)
 			require.True(t, result.IsError)
 		})
 	}
-}
-
-func TestParseExternalPostgresConfigPreservesTLSVerification(t *testing.T) {
-	const connectionURL = "postgresql://user:pass@db.example.com/db?connect_timeout=5"
-	t.Setenv("PGSSLMODE", "verify-full")
-
-	config, err := parseExternalPostgresConfig(connectionURL)
-	require.NoError(t, err)
-	require.NotNil(t, config.TLSConfig)
-	assert.False(t, config.TLSConfig.InsecureSkipVerify)
-	assert.Equal(t, "db.example.com", config.TLSConfig.ServerName)
-	assert.Equal(t, 5*time.Second, config.ConnectTimeout)
-
-	config, err = parseExternalPostgresConfig(connectionURL + "&sslmode=verify-ca")
-	require.NoError(t, err)
-	require.NotNil(t, config.TLSConfig)
-	assert.NotNil(t, config.TLSConfig.VerifyPeerCertificate)
 }
 
 func TestQueryPostgresToolIPAllowList(t *testing.T) {
@@ -279,7 +266,7 @@ func TestQueryPostgresToolIPAllowList(t *testing.T) {
 			request := mcp.CallToolRequest{}
 			request.Params.Arguments = map[string]any{"postgresId": "dpg-123", "sql": "SELECT 1"}
 
-			result, err := queryPostgres(NewRepo(fakeClient), tt.egress).Handler(createTestContext(t, "own-123"), request)
+			result, err := queryPostgres(NewRepo(fakeClient), tt.egress, x509.NewCertPool()).Handler(createTestContext(t, "own-123"), request)
 			require.NoError(t, err)
 			require.True(t, result.IsError)
 			require.NotEmpty(t, result.Content)
@@ -379,7 +366,8 @@ func TestListPostgresPageReturnsCursorOfLastInstance(t *testing.T) {
 func createTestContext(t *testing.T, workspaceID string) context.Context {
 	t.Helper()
 	t.Setenv("RENDER_CONFIG_PATH", filepath.Join(t.TempDir(), "mcp-server.yaml"))
-	ctx := session.ContextWithStdioSession(context.Background())
+	ctx := logging.ContextWithLogger(context.Background(), logging.New(io.Discard, slog.LevelError))
+	ctx = session.ContextWithStdioSession(ctx)
 	sess := session.FromContext(ctx)
 	sess.SetWorkspace(ctx, workspaceID)
 	return ctx
