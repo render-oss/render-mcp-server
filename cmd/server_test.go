@@ -1001,6 +1001,32 @@ func TestWorkspaceScopedToolsAcceptOptionalWorkspaceID(t *testing.T) {
 	}
 }
 
+// Workspace inference from a named resource applies only to read-only tools,
+// so a write tool annotated read-only by mistake would skip the user's
+// workspace confirmation. Adding a tool here should be a deliberate choice.
+func TestOnlyReadOnlyToolsInferWorkspaceFromResources(t *testing.T) {
+	t.Setenv(featuresEnabledEnv, featureServiceSuspend)
+	var inferring []string
+	for _, tool := range buildWorkspaceScopedTools(nil) {
+		readOnly := tool.Tool.Annotations.ReadOnlyHint
+		if readOnly == nil || !*readOnly {
+			continue
+		}
+		for _, param := range []string{"serviceId", "postgresId", "keyValueId", "blueprintId", "resourceId", "resource"} {
+			if _, ok := tool.Tool.InputSchema.Properties[param]; ok {
+				inferring = append(inferring, tool.Tool.Name)
+				break
+			}
+		}
+	}
+
+	require.ElementsMatch(t, []string{
+		"get_blueprint", "get_deploy", "get_key_value", "get_metrics", "get_postgres", "get_service",
+		"list_deploys", "list_environment_variables", "list_events", "list_log_label_values", "list_logs",
+		"query_render_postgres",
+	}, inferring)
+}
+
 // Exercises list_events over the real HTTP transport, covering tool
 // registration, workspace scoping, filter encoding, and event details reaching
 // the caller.

@@ -64,7 +64,13 @@ Every resource tool also accepts an optional `workspaceId`. After the user confi
 explicit across MCP reconnects and transport-session changes. If `workspaceId` is omitted, the server
 temporarily falls back to the workspace selected in the current MCP session. That implicit
 session-based behavior is deprecated and is scheduled for removal. When no workspace is selected, a
-call uses the credential's workspace if it can access exactly one, without saving it to the session.
+call uses the credential's workspace if it can access exactly one, without saving it to the session. With
+`FEATURES_ENABLED=resource-workspace`, a read-only tool call with no workspace selected that names resources (`serviceId`,
+`postgresId`, `keyValueId`, `blueprintId`, `resourceId`, or up to 10 service, Postgres or Key Value IDs in
+`resource`) runs in their workspace only if every one is found and they all belong to the same workspace.
+If a resource is not found or the resources span workspaces, the call fails with an error naming the
+resource to fix. Tools that change
+resources, such as `trigger_deploy`, always need the `workspaceId` the user confirmed.
 
 ### Projects
 

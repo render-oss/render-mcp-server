@@ -264,6 +264,7 @@ func buildWorkspaceScopedTools(c *client.ClientWithResponses) []server.ServerToo
 	tools = append(tools, blueprint.Tools(c)...)
 
 	resolver := workspace.NewResolver(c)
+	resolver.UseResourceWorkspace = resourceWorkspaceEnabled()
 	scopeTools := func(tools []server.ServerTool) []server.ServerTool {
 		return workspace.ScopeTools(resolver, workspace.AddWorkspaceIDParam(tools...)...)
 	}

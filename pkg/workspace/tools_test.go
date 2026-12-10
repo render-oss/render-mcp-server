@@ -1116,3 +1116,158 @@ func (fakeMCPSession) Initialize() {}
 func (fakeMCPSession) Initialized() bool {
 	return true
 }
+
+func TestScopeToolsUsesNamedResourceWorkspaceWhenNoneSelected(t *testing.T) {
+	ownerClient := &fakeOwnerClient{
+		services: map[string]*client.Service{"srv-a": {OwnerId: "tea-a"}, "crn-a": {OwnerId: "tea-a"}},
+		postgres: map[string]*client.PostgresDetail{
+			"dpg-a": {Owner: client.Owner{Id: "tea-a"}},
+			"dpg-b": {Owner: client.Owner{Id: "tea-b"}},
+		},
+	}
+	tests := []struct {
+		name      string
+		args      map[string]interface{}
+		workspace string
+	}{
+		{name: "serviceId", args: map[string]interface{}{"serviceId": "srv-a"}, workspace: "tea-a"},
+		{name: "metrics resourceId", args: map[string]interface{}{"resourceId": "dpg-b"}, workspace: "tea-b"},
+		{name: "logs resources in one workspace", args: map[string]interface{}{"resource": []interface{}{"dpg-a", "srv-a"}}, workspace: "tea-a"},
+		{name: "cron job metrics resourceId", args: map[string]interface{}{"resourceId": "crn-a"}, workspace: "tea-a"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := contextWithHTTPSession(t, session.NewInMemoryStore(), "fresh-session")
+			result, handledWorkspace := callResourceWorkspaceTool(t, ownerClient, true, true, ctx, tt.args)
+
+			require.False(t, result.IsError)
+			assert.Equal(t, tt.workspace, handledWorkspace)
+			_, err := session.FromContext(ctx).GetWorkspace(ctx)
+			assert.ErrorIs(t, err, config.ErrNoWorkspace)
+		})
+	}
+}
+
+func TestScopeToolsRefusesAmbiguousResourceWorkspace(t *testing.T) {
+	tests := []struct {
+		name     string
+		enabled  bool
+		selected string
+		args     map[string]interface{}
+		wantErr  string
+		lookups  int
+		write    bool
+	}{
+		{name: "write tool", enabled: true, write: true, args: map[string]interface{}{"serviceId": "srv-a"}, wantErr: "no workspace selected"},
+		{name: "feature disabled", args: map[string]interface{}{"serviceId": "srv-a"}, wantErr: "no workspace selected"},
+		{name: "resource missing", enabled: true, args: map[string]interface{}{"serviceId": "srv-missing"}, wantErr: "srv-missing was not found", lookups: 1},
+		{name: "no resource named", enabled: true, wantErr: "no workspace selected"},
+		{name: "resource forbidden", enabled: true, args: map[string]interface{}{"serviceId": "srv-forbidden"}, wantErr: "could not look up srv-forbidden", lookups: 1},
+		{name: "workflow after a service in logs resources", enabled: true, args: map[string]interface{}{"resource": []interface{}{"srv-a", "wfl-a"}}, wantErr: "no workspace selected"},
+		{name: "logs resources in two workspaces", enabled: true, args: map[string]interface{}{"resource": []interface{}{"srv-a", "dpg-b"}}, wantErr: "srv-a is in tea-a, but dpg-b is in tea-b", lookups: 2},
+		{name: "datastore ID as serviceId", enabled: true, args: map[string]interface{}{"serviceId": "dpg-b"}, wantErr: "no workspace selected"},
+		{name: "unknown metrics resource format", enabled: true, args: map[string]interface{}{"resourceId": "xyz-a"}, wantErr: "no workspace selected"},
+		{
+			name:    "too many logs resources",
+			enabled: true,
+			args: map[string]interface{}{"resource": []interface{}{
+				"srv-a", "srv-a", "srv-a", "srv-a", "srv-a", "srv-a", "srv-a", "srv-a", "srv-a", "srv-a", "srv-a",
+			}},
+			wantErr: "names 11 resources",
+		},
+		{
+			name:     "session workspace differs",
+			enabled:  true,
+			selected: "tea-session",
+			args:     map[string]interface{}{"serviceId": "srv-a"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ownerClient := &fakeOwnerClient{
+				services:  map[string]*client.Service{"srv-a": {OwnerId: "tea-a"}},
+				postgres:  map[string]*client.PostgresDetail{"dpg-b": {Owner: client.Owner{Id: "tea-b"}}},
+				forbidden: map[string]bool{"srv-forbidden": true},
+			}
+			ctx := contextWithHTTPSession(t, session.NewInMemoryStore(), "fresh-session")
+			if tt.selected != "" {
+				require.NoError(t, session.FromContext(ctx).SetWorkspace(ctx, tt.selected))
+			}
+			result, handledWorkspace := callResourceWorkspaceTool(t, ownerClient, tt.enabled, !tt.write, ctx, tt.args)
+
+			if tt.wantErr != "" {
+				require.True(t, result.IsError)
+				assert.Equal(t, tt.lookups, ownerClient.totalResourceCalls())
+				assert.Contains(t, result.Content[0].(mcp.TextContent).Text, tt.wantErr)
+				return
+			}
+			assert.Equal(t, tt.selected, handledWorkspace)
+			assert.Equal(t, 0, ownerClient.totalResourceCalls())
+		})
+	}
+}
+
+func callResourceWorkspaceTool(
+	t *testing.T,
+	ownerClient *fakeOwnerClient,
+	enabled bool,
+	readOnly bool,
+	ctx context.Context,
+	args map[string]interface{},
+) (*mcp.CallToolResult, string) {
+	t.Helper()
+	resolver := workspace.NewResolver(ownerClient)
+	resolver.UseResourceWorkspace = enabled
+	var handledWorkspace string
+	baseTool := server.ServerTool{
+		Tool: mcp.NewTool("workspace_sensitive_tool", mcp.WithReadOnlyHintAnnotation(readOnly)),
+		Handler: func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			var err error
+			handledWorkspace, err = session.FromContext(ctx).GetWorkspace(ctx)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText("ok"), nil
+		},
+	}
+	scopedTool := workspace.ScopeTools(resolver, workspace.AddWorkspaceIDParam(baseTool)...)[0]
+	result, err := scopedTool.Handler(ctx, toolRequest(args))
+	require.NoError(t, err)
+	return result, handledWorkspace
+}
+
+// A wrong resource ID fails even when the credential's only workspace would
+// otherwise be used, so the agent learns it passed a bad ID.
+func TestScopeToolsRefusesMissingResourceBeforeSoleWorkspace(t *testing.T) {
+	ownerClient := &fakeOwnerClient{owners: map[string]*client.Owner{"tea-only": {Id: "tea-only"}}}
+	ctx := contextWithHTTPSession(t, session.NewInMemoryStore(), "fresh-session")
+
+	result, _ := callResourceWorkspaceTool(t, ownerClient, true, true, ctx,
+		map[string]interface{}{"serviceId": "srv-missing"})
+
+	require.True(t, result.IsError)
+	assert.Contains(t, result.Content[0].(mcp.TextContent).Text, "srv-missing was not found")
+}
+
+// A session store failure is not "no workspace selected": the resolver fails
+// the call instead of inferring or guessing a workspace.
+func TestScopeToolsFailsOnSessionStoreErrors(t *testing.T) {
+	redisServer := miniredis.RunT(t)
+	store, err := session.NewRedisStore("redis://" + redisServer.Addr() + "?max_retries=-1&dial_timeout=100ms")
+	require.NoError(t, err)
+	ctx := contextWithHTTPSession(t, store, "session-a")
+	redisServer.Close()
+	ownerClient := &fakeOwnerClient{
+		owners:   map[string]*client.Owner{"tea-a": {Id: "tea-a"}},
+		services: map[string]*client.Service{"srv-a": {OwnerId: "tea-a"}},
+	}
+
+	result, _ := callResourceWorkspaceTool(t, ownerClient, true, true, ctx,
+		map[string]interface{}{"serviceId": "srv-a"})
+
+	require.True(t, result.IsError)
+	assert.Contains(t, result.Content[0].(mcp.TextContent).Text, "could not read the session's selected workspace")
+	assert.Equal(t, 0, ownerClient.totalCalls()+ownerClient.totalResourceCalls())
+}

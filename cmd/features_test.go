@@ -127,7 +127,7 @@ func TestFeaturesIgnoreUnknownNames(t *testing.T) {
 		}
 		require.Equal(t, "WARN", record["level"])
 		require.Equal(t, featuresEnabledEnv, record["env"])
-		require.Equal(t, []any{featureDurability21, featureServiceSuspend}, record["known_features"])
+		require.Equal(t, []any{featureDurability21, featureServiceSuspend, featureResourceWorkspace}, record["known_features"])
 		warned = append(warned, record["feature"].(string))
 	}
 	// Each name is logged once, though startup reads the list more than once.

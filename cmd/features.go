@@ -17,11 +17,12 @@ const featuresEnabledEnv = "FEATURES_ENABLED"
 
 // Features listed here are off unless named in FEATURES_ENABLED.
 const (
-	featureDurability21   = "durability-2.1"
-	featureServiceSuspend = "service-suspend"
+	featureDurability21      = "durability-2.1"
+	featureServiceSuspend    = "service-suspend"
+	featureResourceWorkspace = "resource-workspace"
 )
 
-var knownFeatures = []string{featureDurability21, featureServiceSuspend}
+var knownFeatures = []string{featureDurability21, featureServiceSuspend, featureResourceWorkspace}
 
 // warnedUnknownFeatures holds the unknown names already logged, so each is
 // logged once even though enabledFeatures runs once per feature group.
@@ -50,6 +51,12 @@ func enabledFeatures() map[string]bool {
 		}
 		enabled[name] = true
 	}
+	return enabled
+}
+
+func resourceWorkspaceEnabled() bool {
+	enabled := enabledFeatures()[featureResourceWorkspace]
+	logging.Info("Resource workspace inference", logging.OneOffField("enabled", enabled))
 	return enabled
 }
 
