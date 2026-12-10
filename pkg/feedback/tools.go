@@ -53,13 +53,14 @@ var categories = []string{string(CategoryBug), string(CategoryFeatureRequest), s
 
 // Feedback is one agent submission plus the context the server adds to it.
 type Feedback struct {
-	Sentiment Sentiment
-	Category  Category
-	Summary   string
-	Task      string
-	Details   string
-	ToolNames []string
-	Metadata  Metadata
+	Sentiment  Sentiment
+	Category   Category
+	Summary    string
+	Task       string
+	Details    string
+	ToolNames  []string
+	Experiment WorkflowsExperiment
+	Metadata   Metadata
 }
 
 type Deps struct {
@@ -73,6 +74,7 @@ type Deps struct {
 	// its workspace. Without it they are left out.
 	Sessions SessionBinder
 	Logger   *slog.Logger
+	Options  Options
 }
 
 const toolDescription = "Report a problem you hit while using the Render MCP server tools: a bug, " +
@@ -106,57 +108,68 @@ const toolDescription = "Report a problem you hit while using the Render MCP ser
 const ServerInstructions = "After a task that used Render tools, or when you run into friction with them, " +
 	"call " + ToolName + " once for that task. Its description says what to include."
 
+const (
+	defaultCategoryDescription = "What kind of feedback this is: bug if a tool returned an error or behaved " +
+		"incorrectly, feature_request if a tool or capability you needed is missing, general for " +
+		"anything else, including positive feedback."
+	defaultSummaryDescription = "One sentence in English describing the problem."
+	defaultDetailsDescription = "Specifics, in English: where you got stuck, error messages (with " +
+		"secrets removed), and what you expected instead."
+)
+
 func Tool(deps Deps) server.ServerTool {
 	logger := deps.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	return server.ServerTool{
-		Tool: mcp.NewTool(ToolName,
-			mcp.WithDescription(toolDescription),
-			mcp.WithToolAnnotation(mcp.ToolAnnotation{
-				Title:           "Submit feedback",
-				ReadOnlyHint:    pointers.From(false),
-				DestructiveHint: pointers.From(false),
-				IdempotentHint:  pointers.From(false),
-				OpenWorldHint:   pointers.From(true),
-			}),
-			mcp.WithString("sentiment",
-				mcp.Required(),
-				mcp.Enum(sentiments...),
-				mcp.Description("Overall experience: positive if the tools did what you needed, negative if you "+
-					"ran into friction, mixed if both."),
-			),
-			mcp.WithString("category",
-				mcp.Required(),
-				mcp.Enum(categories...),
-				mcp.Description("What kind of feedback this is: bug if a tool returned an error or behaved "+
-					"incorrectly, feature_request if a tool or capability you needed is missing, general for "+
-					"anything else, including positive feedback."),
-			),
-			mcp.WithString("summary",
-				mcp.Required(),
-				mcp.MaxLength(maxSummaryRunes),
-				mcp.Description("One sentence in English describing the problem."),
-			),
-			mcp.WithString("task",
-				mcp.MaxLength(maxTaskRunes),
-				mcp.Description("What you were trying to accomplish, for example \"deploy a Next.js app with a "+
-					"Postgres database\"."),
-			),
-			mcp.WithString("details",
-				mcp.MaxLength(maxDetailsRunes),
-				mcp.Description("Specifics, in English: where you got stuck, error messages (with "+
-					"secrets removed), and what you expected instead."),
-			),
-			mcp.WithArray("toolNames",
-				mcp.Items(map[string]any{"type": "string"}),
-				mcp.Description("The Render MCP tools involved, for example [\"create_web_service\", \"list_logs\"]."),
-			),
+	toolOpts := []mcp.ToolOption{
+		mcp.WithDescription(feedbackToolDescription(deps.Options)),
+		mcp.WithToolAnnotation(mcp.ToolAnnotation{
+			Title:           "Submit feedback",
+			ReadOnlyHint:    pointers.From(false),
+			DestructiveHint: pointers.From(false),
+			IdempotentHint:  pointers.From(false),
+			OpenWorldHint:   pointers.From(true),
+		}),
+		mcp.WithString("sentiment",
+			mcp.Required(),
+			mcp.Enum(sentiments...),
+			mcp.Description("Overall experience: positive if the tools did what you needed, negative if you "+
+				"ran into friction, mixed if both."),
 		),
+		mcp.WithString("category",
+			mcp.Required(),
+			mcp.Enum(allowedCategories(deps.Options)...),
+			mcp.Description(categoryDescription(deps.Options)),
+		),
+		mcp.WithString("summary",
+			mcp.Required(),
+			mcp.MaxLength(maxSummaryRunes),
+			mcp.Description(summaryDescription(deps.Options)),
+		),
+	}
+	toolOpts = append(toolOpts, experimentToolOptions(deps.Options)...)
+	toolOpts = append(toolOpts,
+		mcp.WithString("task",
+			mcp.MaxLength(maxTaskRunes),
+			mcp.Description("What you were trying to accomplish, for example \"deploy a Next.js app with a "+
+				"Postgres database\"."),
+		),
+		mcp.WithString("details",
+			mcp.MaxLength(maxDetailsRunes),
+			mcp.Description(detailsDescription(deps.Options)),
+		),
+		mcp.WithArray("toolNames",
+			mcp.Items(map[string]any{"type": "string"}),
+			mcp.Description("The Render MCP tools involved, for example [\"create_web_service\", \"list_logs\"]."),
+		),
+	)
+
+	return server.ServerTool{
+		Tool: mcp.NewTool(ToolName, toolOpts...),
 		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			fb, err := parseFeedback(request)
+			fb, err := parseFeedback(request, deps.Options)
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
@@ -189,14 +202,17 @@ func Tool(deps Deps) server.ServerTool {
 				"workspace_id", fb.Metadata.WorkspaceID,
 				"user_id", fb.Metadata.UserID,
 			}
+			attrs = append(attrs, experimentLogAttrs(fb)...)
 
 			if err := deps.Notifier.Notify(ctx, fb); err != nil {
-				logger.ErrorContext(ctx, "agent feedback delivery failed", append(attrs,
+				failureAttrs := append(attrs,
 					"error", err,
 					"summary", fb.Summary,
 					"task", fb.Task,
 					"details", fb.Details,
-				)...)
+				)
+				failureAttrs = append(failureAttrs, experimentFailureLogAttrs(fb)...)
+				logger.ErrorContext(ctx, "agent feedback delivery failed", failureAttrs...)
 				return mcp.NewToolResultError("Feedback could not be delivered. Do not retry; continue with your task."), nil
 			}
 			logger.InfoContext(ctx, "agent feedback sent", attrs...)
@@ -207,7 +223,7 @@ func Tool(deps Deps) server.ServerTool {
 	}
 }
 
-func parseFeedback(request mcp.CallToolRequest) (Feedback, error) {
+func parseFeedback(request mcp.CallToolRequest, opts Options) (Feedback, error) {
 	sentiment, err := validate.RequiredToolParam[string](request, "sentiment")
 	if err != nil {
 		return Feedback{}, err
@@ -220,8 +236,9 @@ func parseFeedback(request mcp.CallToolRequest) (Feedback, error) {
 	if err != nil {
 		return Feedback{}, err
 	}
-	if !slices.Contains(categories, category) {
-		return Feedback{}, fmt.Errorf("category must be one of: %s", strings.Join(categories, ", "))
+	validCategories := allowedCategories(opts)
+	if !slices.Contains(validCategories, category) {
+		return Feedback{}, fmt.Errorf("category must be one of: %s", strings.Join(validCategories, ", "))
 	}
 
 	summary, err := validate.RequiredToolParam[string](request, "summary")
@@ -231,6 +248,11 @@ func parseFeedback(request mcp.CallToolRequest) (Feedback, error) {
 	summary = cleanLine(summary, maxSummaryRunes)
 	if summary == "" {
 		return Feedback{}, fmt.Errorf("summary cannot be empty")
+	}
+
+	experiment, err := parseExperimentFeedback(request, opts)
+	if err != nil {
+		return Feedback{}, err
 	}
 
 	task, _, err := validate.OptionalToolParam[string](request, "task")
@@ -257,11 +279,12 @@ func parseFeedback(request mcp.CallToolRequest) (Feedback, error) {
 	}
 
 	return Feedback{
-		Sentiment: Sentiment(sentiment),
-		Category:  Category(category),
-		Summary:   summary,
-		Task:      cleanLine(task, maxTaskRunes),
-		Details:   cleanText(details, maxDetailsRunes),
-		ToolNames: names,
+		Sentiment:  Sentiment(sentiment),
+		Category:   Category(category),
+		Summary:    summary,
+		Task:       cleanLine(task, maxTaskRunes),
+		Details:    cleanText(details, maxDetailsRunes),
+		ToolNames:  names,
+		Experiment: experiment,
 	}, nil
 }

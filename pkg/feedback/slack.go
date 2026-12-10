@@ -133,6 +133,7 @@ func summaryFields(fb Feedback) []slackBlock {
 	if fb.Metadata.WorkspaceID != "" {
 		fields = append(fields, field("Workspace", escapeMrkdwn(fb.Metadata.WorkspaceID)))
 	}
+	fields = append(fields, experimentSlackFields(fb)...)
 	if len(fb.ToolNames) > 0 {
 		names := make([]string, len(fb.ToolNames))
 		for i, name := range fb.ToolNames {
@@ -200,6 +201,9 @@ func orUnknown(s string) string {
 }
 
 func categoryHeading(c Category) string {
+	if h, ok := experimentCategoryHeading(c); ok {
+		return h
+	}
 	switch c {
 	case CategoryBug:
 		return ":bug:  Bug report"
@@ -211,6 +215,9 @@ func categoryHeading(c Category) string {
 }
 
 func categoryName(c Category) string {
+	if n, ok := experimentCategoryName(c); ok {
+		return n
+	}
 	switch c {
 	case CategoryBug:
 		return "Bug report"

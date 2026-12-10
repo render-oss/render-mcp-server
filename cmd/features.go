@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/render-oss/render-mcp-server/pkg/feedback"
 	"github.com/render-oss/render-mcp-server/pkg/logging"
 	"github.com/render-oss/render-mcp-server/pkg/postgres"
 	"github.com/render-oss/render-mcp-server/pkg/service"
@@ -20,9 +21,10 @@ const (
 	featureDurability21      = "durability-2.1"
 	featureServiceSuspend    = "service-suspend"
 	featureResourceWorkspace = "resource-workspace"
+	featureWorkflowsFeedback = "workflows-feedback"
 )
 
-var knownFeatures = []string{featureDurability21, featureServiceSuspend, featureResourceWorkspace}
+var knownFeatures = []string{featureDurability21, featureServiceSuspend, featureResourceWorkspace, featureWorkflowsFeedback}
 
 // warnedUnknownFeatures holds the unknown names already logged, so each is
 // logged once even though enabledFeatures runs once per feature group.
@@ -71,6 +73,12 @@ func serviceOptions() service.Options {
 func workflowOptions() workflow.Options {
 	opts := workflow.Options{Durability21: enabledFeatures()[featureDurability21]}
 	logging.Info("Workflows Durability 2.1", logging.OneOffField("enabled", opts.Durability21))
+	return opts
+}
+
+func feedbackOptions() feedback.Options {
+	opts := feedback.Options{WorkflowsProductFit: enabledFeatures()[featureWorkflowsFeedback]}
+	logging.Info("Workflows product-fit feedback experiment", logging.OneOffField("enabled", opts.WorkflowsProductFit))
 	return opts
 }
 

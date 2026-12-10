@@ -695,3 +695,9 @@ the server locally over stdio.
   When the tool is enabled, the server's MCP `instructions` (sent at `initialize`) briefly ask agents
   to send feedback after tasks that used Render tools, or when they run into friction. After reporting,
   agents are asked to tell you, in the language they use with you, that they reported an issue to Render and what it was.
+
+  When `FEATURES_ENABLED` includes `workflows-feedback`, `submit_feedback` also prompts agents to report
+  when a durable execution, multi-step job, or background workflow task leads them to decide against
+  Render Workflows, adds `product_fit` to `category`, and adds optional `productArea` (`workflows`,
+  `services`, `databases`, `blueprints`, `logs_metrics`, `mcp_server`, `other`) and `alternativeChosen`
+  (up to 160 characters) parameters.

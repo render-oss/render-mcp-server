@@ -63,13 +63,18 @@ func bindSession(ctx context.Context, sessions SessionBinder, info mcp.Implement
 // FromEnv enables feedback when FEEDBACK_SLACK_WEBHOOK_URL is set, and returns
 // nil otherwise. When redisURL is set, rate limits and session bindings are
 // shared across instances.
-func FromEnv(c *client.ClientWithResponses, redisURL string, logger *slog.Logger) (*Feature, error) {
+func FromEnv(c *client.ClientWithResponses, redisURL string, logger *slog.Logger, opts ...Options) (*Feature, error) {
 	webhookURL := os.Getenv(WebhookURLEnvKey)
 	if webhookURL == "" {
 		return nil, nil
 	}
 	if err := validateWebhookURL(webhookURL); err != nil {
 		return nil, err
+	}
+
+	var cfg Options
+	if len(opts) > 0 {
+		cfg = opts[0]
 	}
 
 	var rc *redis.Client
@@ -93,6 +98,7 @@ func FromEnv(c *client.ClientWithResponses, redisURL string, logger *slog.Logger
 		API:           c,
 		Sessions:      sessions,
 		Logger:        logger,
+		Options:       cfg,
 	}), nil
 }
 
@@ -103,7 +109,7 @@ func New(deps Deps) *Feature {
 	}
 	return &Feature{
 		Tools:        []server.ServerTool{Tool(deps)},
-		Instructions: ServerInstructions,
+		Instructions: serverInstructions(deps.Options),
 		sessions:     deps.Sessions,
 		logger:       deps.Logger,
 	}

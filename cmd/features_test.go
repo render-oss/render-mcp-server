@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"testing"
 
+	"github.com/render-oss/render-mcp-server/pkg/feedback"
 	"github.com/render-oss/render-mcp-server/pkg/logging"
 	"github.com/render-oss/render-mcp-server/pkg/postgres"
 	"github.com/stretchr/testify/require"
@@ -94,6 +95,30 @@ func TestServiceSuspendFeatureGatesTools(t *testing.T) {
 	require.Len(t, withFeature, len(withoutFeature)+2, "the feature must add the two tools and nothing else")
 }
 
+func TestWorkflowsFeedbackFeatureGatesExperiment(t *testing.T) {
+	t.Setenv(feedback.WebhookURLEnvKey, "https://hooks.slack.com/services/x")
+
+	for _, value := range []string{"", featureDurability21} {
+		t.Setenv(featuresEnabledEnv, value)
+		opts := feedbackOptions()
+		require.False(t, opts.WorkflowsProductFit, value)
+		fb, err := feedback.FromEnv(nil, "", nil, opts)
+		require.NoError(t, err)
+		require.Equal(t, feedback.ServerInstructions, fb.Instructions)
+		require.NotContains(t, fb.Tools[0].Tool.InputSchema.Properties, "productArea")
+		require.NotContains(t, fb.Tools[0].Tool.InputSchema.Properties, "alternativeChosen")
+	}
+
+	t.Setenv(featuresEnabledEnv, featureWorkflowsFeedback)
+	opts := feedbackOptions()
+	require.True(t, opts.WorkflowsProductFit)
+	fb, err := feedback.FromEnv(nil, "", nil, opts)
+	require.NoError(t, err)
+	require.Contains(t, fb.Instructions, "Render Workflows")
+	require.Contains(t, fb.Tools[0].Tool.InputSchema.Properties, "productArea")
+	require.Contains(t, fb.Tools[0].Tool.InputSchema.Properties, "alternativeChosen")
+}
+
 func TestFeaturesIgnoreUnknownNames(t *testing.T) {
 	// Exercise the real server constructor in a child process, so a fatal log
 	// would show up as a failed exit instead of killing this test run.
@@ -127,7 +152,7 @@ func TestFeaturesIgnoreUnknownNames(t *testing.T) {
 		}
 		require.Equal(t, "WARN", record["level"])
 		require.Equal(t, featuresEnabledEnv, record["env"])
-		require.Equal(t, []any{featureDurability21, featureServiceSuspend, featureResourceWorkspace}, record["known_features"])
+		require.Equal(t, []any{featureDurability21, featureServiceSuspend, featureResourceWorkspace, featureWorkflowsFeedback}, record["known_features"])
 		warned = append(warned, record["feature"].(string))
 	}
 	// Each name is logged once, though startup reads the list more than once.

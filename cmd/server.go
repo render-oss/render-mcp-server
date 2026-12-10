@@ -70,7 +70,7 @@ func Serve(transport string) *server.MCPServer {
 
 		// The feedback tool is hosted-only: it needs a Slack webhook secret that
 		// must never ship in the open-source stdio binary.
-		fb, err := feedback.FromEnv(apiClient, os.Getenv("REDIS_URL"), slog.Default())
+		fb, err := feedback.FromEnv(apiClient, os.Getenv("REDIS_URL"), slog.Default(), feedbackOptions())
 		if err != nil {
 			logging.WithError(err).Fatal("feedback tool configuration")
 		}
