@@ -420,6 +420,8 @@ All Blueprint tools require a workspace, supplied through `workspaceId` or the s
 
 - **create_blueprint** - Create a Blueprint from a remote repository and plan its first sync
 
+  For private repositories, the Render account making the request must have Git deployment credentials with access to the repository. These credentials are managed under **Git Deployment Credentials** in [Account Settings](https://dashboard.render.com/u/settings#account-security).
+
   - `repoUrl`: Public repository URL or a repository accessible through a connected Git provider (string, required). Accepts `https://` or `ssh://` URLs without query strings or fragments. SSH URLs are converted to HTTPS; SCP-style remotes such as `git@host:path` are not accepted.
   - `branch`: Branch containing the Blueprint file (string, optional). Defaults to the repository's default branch.
   - `path`: Blueprint file path relative to the repository root (string, optional). Defaults to `render.yaml`.

@@ -369,6 +369,9 @@ func createBlueprint(repo *Repo) server.ServerTool {
 			mcp.WithDescription("This tool is in public alpha (early access). Access to this tool and its contract are subject to change. "+
 				"Create a Render Blueprint from a Blueprint YAML file in a public repository or a "+
 				"repository accessible through a connected Git provider, and plan its first sync. "+
+				"For private repositories, the user's Render account must have Git deployment credentials with access to the repository. "+
+				"If needed, guide the user to connect their Git provider under Git Deployment Credentials in Account Settings "+
+				"(https://dashboard.render.com/u/settings#account-security). "+
 				"By default, the plan creates separate resources and leaves existing resources "+
 				"unchanged. Resource changes are applied only after approval with "+
 				"approve_blueprint. After the first approval, later pushes deploy automatically "+
