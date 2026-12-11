@@ -157,6 +157,9 @@ func TestWorkflowWritesRejectInvalidInputsBeforeClientCalls(t *testing.T) {
 					require.Equal(t, "runtime must be one of node, python", resultText(t, result))
 				}
 			}
+			if tc.key == "plan" || tc.key == "ownerId" {
+				require.Contains(t, resultText(t, result), tc.key)
+			}
 		})
 	}
 	for _, args := range []map[string]any{{}, {"workflowId": " "}, {"workflowId": "wfl-a", "commit": " "}, {"workflowId": "wfl-a", "commit": false}, {"workflowId": "wfl-a", "clearCache": true}} {
@@ -335,5 +338,390 @@ func TestWritesRetainDeadlineWithoutReplaying(t *testing.T) {
 		require.Equal(t, requestTimeout, time.Since(started))
 		require.Equal(t, 1, fake.CreateWorkflowWithResponseCallCount())
 		require.Contains(t, resultText(t, result), "outcome unknown")
+	})
+}
+
+func TestControlPlaneErrorsSurfaceSafe4xxAndReserveReconcileForUnknownOutcomes(t *testing.T) {
+	t.Run("safe 4xx surfaces validation message without misattribution", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+			want   string
+			noLeak string
+		}{
+			{"400 JSON message", http.StatusBadRequest, `{"message":"repo URL must use https"}`, "repo URL must use https", ""},
+			{"404 JSON message", http.StatusNotFound, `{"message":"repository not found or inaccessible"}`, "repository not found or inaccessible", ""},
+			{"409 JSON message", http.StatusConflict, `{"message":"workflow name already exists"}`, "workflow name already exists", ""},
+			{"422 JSON message", http.StatusUnprocessableEntity, `{"message":"invalid buildCommand"}`, "invalid buildCommand", ""},
+			{"400 raw non-JSON does not leak", http.StatusBadRequest, `secret-env-value`, "HTTP 400", "secret-env-value"},
+			{"401 hides body", http.StatusUnauthorized, `{"message":"secret-env-value"}`, "HTTP 401", "secret-env-value"},
+			{"403 hides body", http.StatusForbidden, `{"message":"secret-env-value"}`, "HTTP 403", "secret-env-value"},
+			{"429 hides body", http.StatusTooManyRequests, `{"message":"secret-env-value"}`, "HTTP 429", "secret-env-value"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := fixtureClient(t, func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					io.WriteString(w, tc.body)
+				})
+				result := invoke(t, c, "create_workflow", createArgs())
+				require.True(t, result.IsError)
+				text := resultText(t, result)
+				require.Contains(t, text, tc.want)
+				require.NotContains(t, text, "may already exist")
+				require.NotContains(t, text, "do not automatically repeat")
+				if tc.noLeak != "" {
+					require.NotContains(t, text, tc.noLeak)
+				}
+			})
+		}
+	})
+
+	t.Run("5xx hides body and includes reconciliation guidance", func(t *testing.T) {
+		c := fixtureClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			io.WriteString(w, `{"message":"secret-env-value"}`)
+		})
+		result := invoke(t, c, "create_workflow", createArgs())
+		require.True(t, result.IsError)
+		text := resultText(t, result)
+		require.Contains(t, text, "HTTP 500")
+		require.Contains(t, text, "may already exist")
+		require.Contains(t, text, "list_workflows")
+		require.NotContains(t, text, "secret-env-value")
+	})
+}
+
+func TestCreateWorkflowDescriptionAndSchemaGuidance(t *testing.T) {
+	tool := createWorkflow(NewRepo(nil)).Tool
+	for _, want := range []string{
+		"Render SDK",
+		"@renderinc/sdk/workflows",
+		"registration_failed",
+		"app.start()",
+		"render workflows init",
+		"https://render.com/docs/workflows-defining.md",
+		"https://dashboard.render.com/u/settings#account-security",
+	} {
+		require.Contains(t, tool.Description, want)
+	}
+	repoSchema := tool.InputSchema.Properties["repo"].(map[string]any)
+	require.NotContains(t, repoSchema["description"], "account-security", "settings URL should not be duplicated in repo param")
+	runCmdSchema := tool.InputSchema.Properties["runCommand"].(map[string]any)
+	require.Contains(t, runCmdSchema["description"], "flows/tasks")
+	buildCmdSchema := tool.InputSchema.Properties["buildCommand"].(map[string]any)
+	require.Contains(t, buildCmdSchema["description"], "pip install")
+	require.Contains(t, buildCmdSchema["description"], "npm install")
+}
+
+func TestUpdateWorkflow(t *testing.T) {
+	t.Run("partial and full PATCH encoding", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			args map[string]any
+			want string
+		}{
+			{
+				name: "name and autoDeploy only",
+				args: map[string]any{"workflowId": "wfl-a", "name": "renamed", "autoDeploy": "off"},
+				want: `{"name":"renamed","autoDeployTrigger":"off"}`,
+			},
+			{
+				name: "buildConfig and runCommand",
+				args: map[string]any{
+					"workflowId": "wfl-a", "repo": "https://github.com/example/new", "branch": "main",
+					"rootDir": "wf", "runtime": "node", "buildCommand": "npm install", "runCommand": "npx tsx src/main.ts",
+				},
+				want: `{"runCommand":"npx tsx src/main.ts","buildConfig":{"repo":"https://github.com/example/new","branch":"main","rootDir":"wf","runtime":"node","buildCommand":"npm install"}}`,
+			},
+			{
+				name: "clears branch and rootDir with empty string",
+				args: map[string]any{"workflowId": "wfl-a", "branch": "", "rootDir": ""},
+				want: `{"buildConfig":{"branch":"","rootDir":""}}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls []string
+				var gotBody string
+				c := fixtureClient(t, func(w http.ResponseWriter, r *http.Request) {
+					calls = append(calls, r.Method+" "+r.URL.Path)
+					if r.Method == http.MethodGet && r.URL.Path == "/workflows/wfl-a" {
+						io.WriteString(w, `{"id":"wfl-a","ownerId":"tea-a","name":"old"}`)
+						return
+					}
+					require.Equal(t, http.MethodPatch, r.Method)
+					require.Equal(t, "/workflows/wfl-a", r.URL.Path)
+					b, err := io.ReadAll(r.Body)
+					require.NoError(t, err)
+					gotBody = string(b)
+					io.WriteString(w, `{"id":"wfl-a","ownerId":"tea-a","name":"renamed"}`)
+				})
+				wf := decodeResult[workflowclient.Workflow](t, invoke(t, c, "update_workflow", tc.args))
+				require.Equal(t, "wfl-a", wf.Id)
+				require.Equal(t, []string{"GET /workflows/wfl-a", "PATCH /workflows/wfl-a"}, calls)
+				require.JSONEq(t, tc.want, gotBody)
+			})
+		}
+	})
+
+	t.Run("rejects invalid inputs before API call", func(t *testing.T) {
+		for _, args := range []map[string]any{
+			{},
+			{"workflowId": " "},
+			{"workflowId": "wfl-a"},
+			{"workflowId": "wfl-a", "name": " "},
+			{"workflowId": "wfl-a", "repo": ""},
+			{"workflowId": "wfl-a", "buildCommand": ""},
+			{"workflowId": "wfl-a", "runCommand": ""},
+			{"workflowId": "wfl-a", "branch": " "},
+			{"workflowId": "wfl-a", "rootDir": " "},
+			{"workflowId": "wfl-a", "runtime": "docker"},
+			{"workflowId": "wfl-a", "autoDeploy": "yes"},
+			{"workflowId": "wfl-a", "unknownField": "x"},
+		} {
+			fake := &fakes.FakeWorkflowRepoClient{}
+			result := callWrite(t, writeContext(t), updateWorkflow(NewRepo(fake)), args)
+			require.True(t, result.IsError, fmt.Sprint(args))
+			require.Zero(t, fake.GetWorkflowWithResponseCallCount())
+			require.Zero(t, fake.UpdateWorkflowWithResponseCallCount())
+		}
+	})
+
+	t.Run("checks workspace before PATCH", func(t *testing.T) {
+		fake := &fakes.FakeWorkflowRepoClient{}
+		fake.GetWorkflowWithResponseReturns(parse(client.ParseGetWorkflowResponse, writeResponse(200, `{"id":"wfl-a","ownerId":"tea-other"}`), nil))
+		result := callWrite(t, writeContext(t), updateWorkflow(NewRepo(fake)), map[string]any{"workflowId": "wfl-a", "name": "renamed"})
+		require.True(t, result.IsError)
+		require.Equal(t, 1, fake.GetWorkflowWithResponseCallCount())
+		require.Zero(t, fake.UpdateWorkflowWithResponseCallCount())
+	})
+
+	t.Run("surfaces 400 message without misattribution and reconciles on 500", func(t *testing.T) {
+		for _, tc := range []struct {
+			status        int
+			body          string
+			wantContains  string
+			wantReconcile bool
+		}{
+			{http.StatusBadRequest, `{"message":"invalid repo URL"}`, "invalid repo URL", false},
+			{http.StatusInternalServerError, `{"message":"secret"}`, "HTTP 500", true},
+		} {
+			c := fixtureClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					io.WriteString(w, `{"id":"wfl-a","ownerId":"tea-a"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			})
+			result := invoke(t, c, "update_workflow", map[string]any{"workflowId": "wfl-a", "name": "renamed"})
+			require.True(t, result.IsError)
+			text := resultText(t, result)
+			require.Contains(t, text, tc.wantContains)
+			require.Equal(t, tc.wantReconcile, strings.Contains(text, "may already have been applied"))
+			require.NotContains(t, text, "secret")
+		}
+	})
+}
+
+func TestStartTaskRun(t *testing.T) {
+	t.Run("encodes ID, slug, positional, named, and idempotencyKey", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			args map[string]any
+			want string
+		}{
+			{"by ID no input", map[string]any{"task": "tsk-a"}, `{"task":"tsk-a","input":[]}`},
+			{"by ID positional", map[string]any{"task": "tsk-a", "input": []any{1.0, "x"}}, `{"task":"tsk-a","input":[1,"x"]}`},
+			{"by ID named with key", map[string]any{"task": "tsk-a", "input": map[string]any{"k": "v"}, "idempotencyKey": "key-1"}, `{"task":"tsk-a","input":{"k":"v"},"idempotencyKey":"key-1"}`},
+			{"by unversioned slug", map[string]any{"task": "my-wf/my-task", "input": []any{2.0}}, `{"task":"tsk-a","input":[2]}`},
+			{"by versioned slug", map[string]any{"task": "my-wf/my-task:v1"}, `{"task":"tsk-a","input":[]}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var lastBody string
+				c := fixtureClient(t, func(w http.ResponseWriter, r *http.Request) {
+					switch r.Method + " " + r.URL.Path {
+					case "GET /workflows/wfl-a":
+						io.WriteString(w, `{"id":"wfl-a","ownerId":"tea-a","slug":"my-wf"}`)
+					case "GET /workflowversions/wfv-a":
+						io.WriteString(w, `{"id":"wfv-a","workflowId":"wfl-a","name":"v1","status":"ready"}`)
+					case "GET /tasks/tsk-a":
+						io.WriteString(w, `{"id":"tsk-a","name":"my-task","workflowId":"wfl-a","workflowVersionId":"wfv-a"}`)
+					case "GET /tasks":
+						require.Equal(t, "tea-a", r.URL.Query().Get("ownerId"))
+						io.WriteString(w, `[{"task":{"id":"tsk-a","name":"my-task","workflowId":"wfl-a","workflowVersionId":"wfv-a"},"cursor":"next"}]`)
+					case "POST /task-runs":
+						b, err := io.ReadAll(r.Body)
+						require.NoError(t, err)
+						lastBody = string(b)
+						w.WriteHeader(http.StatusAccepted)
+						io.WriteString(w, `{"id":"trn-new","taskId":"tsk-a","status":"pending"}`)
+					default:
+						t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+						w.WriteHeader(http.StatusNotFound)
+					}
+				})
+				run := decodeResult[workflowclient.TaskRun](t, invoke(t, c, "start_task_run", tc.args))
+				require.Equal(t, "trn-new", run.Id)
+				require.JSONEq(t, tc.want, lastBody)
+			})
+		}
+
+		tool := startTaskRun(NewRepo(nil)).Tool
+		inputSchema := tool.InputSchema.Properties["input"].(map[string]any)
+		require.NotContains(t, inputSchema, "oneOf", "avoid oneOf/typeless array schemas rejected by OpenAI and Gemini MCP clients")
+		require.NotContains(t, inputSchema, "type")
+	})
+
+	t.Run("rejects invalid inputs and foreign workspace before POST", func(t *testing.T) {
+		multiTaskFallback := `[{"task":{"id":"tsk-a","name":"my-task","workflowId":"wfl-a","workflowVersionId":"wfv-a"}},{"task":{"id":"tsk-b","name":"other","workflowId":"wfl-b","workflowVersionId":"wfv-b"}}]`
+		for _, tc := range []struct {
+			name          string
+			owner         string
+			tasks         string
+			versionStatus string
+			args          map[string]any
+			want          string
+		}{
+			{"missing task", "tea-a", "", "", map[string]any{}, "task"},
+			{"bad task ref", "tea-a", "", "", map[string]any{"task": "flw-a"}, "task ID"},
+			{"string input", "tea-a", "", "", map[string]any{"task": "tsk-a", "input": "bad"}, "input must be"},
+			{"missing slug", "tea-a", "[]", "", map[string]any{"task": "my-wf/missing"}, "was not found"},
+			{"mismatched workflow slug fallback (WOR-2261)", "tea-a", "", "", map[string]any{"task": "other-wf/my-task"}, "was not found"},
+			{"mismatched task name fallback (WOR-2261)", "tea-a", "", "", map[string]any{"task": "my-wf/typo"}, "was not found"},
+			{"mismatched version fallback (WOR-2261)", "tea-a", "", "", map[string]any{"task": "my-wf/my-task:v99"}, "was not found"},
+			{"multi-row unfiltered fallback (WOR-2261)", "tea-a", multiTaskFallback, "", map[string]any{"task": "my-wf/my-task"}, "was not found"},
+			{"unready version fallback for unversioned slug", "tea-a", "", "building", map[string]any{"task": "my-wf/my-task"}, "was not found"},
+			{"foreign ID", "tea-other", "", "", map[string]any{"task": "tsk-a"}, "tea-a"},
+			{"foreign slug", "tea-other", "", "", map[string]any{"task": "my-wf/my-task"}, "tea-a"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				writes := 0
+				versionStatus := tc.versionStatus
+				if versionStatus == "" {
+					versionStatus = "ready"
+				}
+				c := fixtureClient(t, func(w http.ResponseWriter, r *http.Request) {
+					switch r.Method + " " + r.URL.Path {
+					case "GET /workflows/wfl-a":
+						fmt.Fprintf(w, `{"id":"wfl-a","ownerId":%q,"slug":"my-wf"}`, tc.owner)
+					case "GET /workflowversions/wfv-a":
+						fmt.Fprintf(w, `{"id":"wfv-a","workflowId":"wfl-a","name":"v1","status":%q}`, versionStatus)
+					case "GET /tasks/tsk-a":
+						io.WriteString(w, `{"id":"tsk-a","name":"my-task","workflowId":"wfl-a","workflowVersionId":"wfv-a"}`)
+					case "GET /tasks":
+						if tc.tasks != "" {
+							io.WriteString(w, tc.tasks)
+						} else {
+							io.WriteString(w, `[{"task":{"id":"tsk-a","name":"my-task","workflowId":"wfl-a","workflowVersionId":"wfv-a"},"cursor":"next"}]`)
+						}
+					case "POST /task-runs":
+						writes++
+						w.WriteHeader(http.StatusAccepted)
+					}
+				})
+				result := invoke(t, c, "start_task_run", tc.args)
+				require.True(t, result.IsError)
+				require.Contains(t, resultText(t, result), tc.want)
+				require.Zero(t, writes)
+			})
+		}
+	})
+
+	t.Run("400 surfaces message without misattribution and 500 names idempotencyKey", func(t *testing.T) {
+		for _, tc := range []struct {
+			status        int
+			body          string
+			wantContains  string
+			wantReconcile bool
+		}{
+			{http.StatusBadRequest, `{"message":"invalid task arguments"}`, "invalid task arguments", false},
+			{http.StatusInternalServerError, `{"message":"secret input"}`, "same idempotencyKey", true},
+		} {
+			c := fixtureClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /workflows/wfl-a":
+					io.WriteString(w, `{"id":"wfl-a","ownerId":"tea-a"}`)
+				case "GET /tasks/tsk-a":
+					io.WriteString(w, `{"id":"tsk-a","name":"my-task","workflowId":"wfl-a"}`)
+				case "POST /task-runs":
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					io.WriteString(w, tc.body)
+				}
+			})
+			result := invoke(t, c, "start_task_run", map[string]any{"task": "tsk-a", "idempotencyKey": "key-1"})
+			require.True(t, result.IsError)
+			text := resultText(t, result)
+			require.Contains(t, text, tc.wantContains)
+			require.Equal(t, tc.wantReconcile, strings.Contains(text, "may already have started"))
+			require.NotContains(t, text, "secret")
+		}
+	})
+}
+
+func TestCancelTaskRun(t *testing.T) {
+	t.Run("cancels running task run and rejects terminal statuses", func(t *testing.T) {
+		status := "running"
+		deletes := 0
+		c := fixtureClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method + " " + r.URL.Path {
+			case "GET /workflows/wfl-a":
+				io.WriteString(w, `{"id":"wfl-a","ownerId":"tea-a"}`)
+			case "GET /tasks/tsk-a":
+				io.WriteString(w, `{"id":"tsk-a","name":"my-task","workflowId":"wfl-a"}`)
+			case "GET /task-runs/trn-a":
+				fmt.Fprintf(w, `{"id":"trn-a","taskId":"tsk-a","status":%q}`, status)
+			case "DELETE /task-runs/trn-a":
+				deletes++
+				w.WriteHeader(http.StatusNoContent)
+			}
+		})
+		got := decodeResult[TaskRunCancellation](t, invoke(t, c, "cancel_task_run", map[string]any{"taskRunId": "trn-a"}))
+		require.Equal(t, "trn-a", got.TaskRunID)
+		require.True(t, got.Requested)
+		require.Contains(t, got.NextStep, "get_workflow_run")
+		require.Equal(t, 1, deletes)
+
+		for _, terminalStatus := range []string{"completed", "succeeded", "failed", "canceled"} {
+			status = terminalStatus
+			result := invoke(t, c, "cancel_task_run", map[string]any{"taskRunId": "trn-a"})
+			require.True(t, result.IsError, terminalStatus)
+			require.Contains(t, resultText(t, result), "already "+terminalStatus)
+		}
+		require.Equal(t, 1, deletes)
+	})
+
+	t.Run("survives oversized detail response via scanTaskRuns and checks workspace", func(t *testing.T) {
+		for _, owner := range []string{"tea-a", "tea-other"} {
+			t.Run(owner, func(t *testing.T) {
+				deletes := 0
+				c := fixtureClient(t, func(w http.ResponseWriter, r *http.Request) {
+					switch r.Method + " " + r.URL.Path {
+					case "GET /workflows/wfl-a":
+						fmt.Fprintf(w, `{"id":"wfl-a","ownerId":%q}`, owner)
+					case "GET /tasks/tsk-a":
+						io.WriteString(w, `{"id":"tsk-a","name":"my-task","workflowId":"wfl-a"}`)
+					case "GET /task-runs/trn-a":
+						fmt.Fprintf(w, `{"id":"trn-a","taskId":"tsk-a","status":"running","results":["%s"]}`, strings.Repeat("x", maxResponseBytes))
+					case "GET /task-runs":
+						io.WriteString(w, `[{"taskRun":{"id":"trn-a","taskId":"tsk-a","status":"running"},"cursor":"end"}]`)
+					case "DELETE /task-runs/trn-a":
+						deletes++
+						w.WriteHeader(http.StatusNoContent)
+					}
+				})
+				result := invoke(t, c, "cancel_task_run", map[string]any{"taskRunId": "trn-a"})
+				require.Equal(t, owner != "tea-a", result.IsError)
+				if owner == "tea-a" {
+					require.Equal(t, 1, deletes)
+				} else {
+					require.Zero(t, deletes)
+				}
+			})
+		}
 	})
 }

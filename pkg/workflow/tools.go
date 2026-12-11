@@ -11,6 +11,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/render-oss/render-mcp-server/pkg/client"
+	workflowclient "github.com/render-oss/render-mcp-server/pkg/client/workflows"
 	"github.com/render-oss/render-mcp-server/pkg/pointers"
 	"github.com/render-oss/render-mcp-server/pkg/validate"
 )
@@ -26,11 +27,12 @@ type Options struct {
 }
 
 func Tools(c *client.ClientWithResponses, opts Options) []server.ServerTool {
-	r := NewRepo(limitResponses(c))
+	r := NewRepo(LimitResponses(c))
 	return []server.ServerTool{
 		listWorkflows(r), getWorkflow(r), listVersions(r), getVersion(r),
 		listTasks(r), getTask(r), listRuns(r), getRun(r), getResults(r),
-		createWorkflow(r), createWorkflowVersion(r),
+		createWorkflow(r), updateWorkflow(r), createWorkflowVersion(r),
+		startTaskRun(r), cancelTaskRun(r),
 		listFlows(r), getFlow(r), listFlowRuns(r, opts), getFlowRun(r), getFlowRunResults(r),
 		listFlowRunSteps(r, opts), getFlowRunStep(r, opts), startFlowRun(r), cancelFlowRun(r, opts),
 	}
@@ -53,7 +55,7 @@ func WithLimits(tools []server.ServerTool) []server.ServerTool {
 }
 
 type toolSpec struct {
-	Name, Description string
+	Name, Title, Description string
 	// Destructive applies to write tools only.
 	Destructive bool
 	Handler     func(context.Context, mcp.CallToolRequest) (any, error)
@@ -62,7 +64,7 @@ type toolSpec struct {
 
 // readTool keeps the same annotations and error convention as other services.
 func readTool(spec toolSpec) server.ServerTool {
-	options := append([]mcp.ToolOption{mcp.WithDescription(spec.Description), mcp.WithToolAnnotation(mcp.ToolAnnotation{ReadOnlyHint: pointers.From(true), DestructiveHint: pointers.From(false), IdempotentHint: pointers.From(true), OpenWorldHint: pointers.From(false)})}, spec.Options...)
+	options := append([]mcp.ToolOption{mcp.WithDescription(spec.Description), mcp.WithToolAnnotation(mcp.ToolAnnotation{Title: spec.Title, ReadOnlyHint: pointers.From(true), DestructiveHint: pointers.From(false), IdempotentHint: pointers.From(true), OpenWorldHint: pointers.From(false)})}, spec.Options...)
 	tool := mcp.NewTool(spec.Name, options...)
 	return server.ServerTool{Tool: tool, Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		// Reject typos rather than silently ignoring a filter and widening a query.
@@ -119,6 +121,16 @@ func optionalString(q mcp.CallToolRequest, name string) (*string, error) {
 	}
 	return &s, nil
 }
+func optionalClearableString(q mcp.CallToolRequest, name string) (*string, error) {
+	s, ok, e := validate.OptionalToolParam[string](q, name)
+	if e != nil || !ok {
+		return nil, e
+	}
+	if s != "" && strings.TrimSpace(s) == "" {
+		return nil, fmt.Errorf("%s must be non-blank or empty string to clear", name)
+	}
+	return &s, nil
+}
 func one(q mcp.CallToolRequest, name string) (*[]string, error) {
 	s, e := optionalString(q, name)
 	if e != nil || s == nil {
@@ -163,6 +175,7 @@ func page[T any](items []T, cursor *string) any {
 func listWorkflows(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "list_workflows",
+		Title:       "List workflows",
 		Description: "Discover Workflows in the selected workspace. Returns one page and nextCursor; follow until null or an empty page.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			p := &client.ListWorkflowsParams{}
@@ -185,6 +198,7 @@ func listWorkflows(r *Repo) server.ServerTool {
 func getWorkflow(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "get_workflow",
+		Title:       "Get workflow",
 		Description: "Get a Workflow's configuration and verify it belongs to the selected workspace.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			id, e := requiredID(q, "workflowId")
@@ -198,9 +212,34 @@ func getWorkflow(r *Repo) server.ServerTool {
 		},
 	})
 }
+
+// WorkflowVersionSummary adds a dynamic diagnostic hint only when a version
+// fails to build or register, keeping failure guidance out of tools/list.
+type WorkflowVersionSummary struct {
+	workflowclient.WorkflowVersion
+	NextStep string `json:"nextStep,omitempty"`
+}
+
+func summarizeVersion(v workflowclient.WorkflowVersion) WorkflowVersionSummary {
+	summary := WorkflowVersionSummary{WorkflowVersion: v}
+	if v.Status == workflowclient.BuildFailed || v.Status == workflowclient.RegistrationFailed {
+		summary.NextStep = "Call list_logs with workflowId in resource to inspect build and registration logs."
+	}
+	return summary
+}
+
+func summarizeVersions(versions []workflowclient.WorkflowVersion) []WorkflowVersionSummary {
+	out := make([]WorkflowVersionSummary, len(versions))
+	for i, v := range versions {
+		out[i] = summarizeVersion(v)
+	}
+	return out
+}
+
 func listVersions(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "list_workflow_versions",
+		Title:       "List workflow versions",
 		Description: "List Workflow versions and their build/registration status. Use nextCursor for another page.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			p := &client.ListWorkflowVersionsParams{}
@@ -212,7 +251,7 @@ func listVersions(r *Repo) server.ServerTool {
 				return nil, e
 			}
 			v, c, e := r.ListVersions(ctx, p)
-			return page(v, c), e
+			return page(summarizeVersions(v), c), e
 		},
 		Options: pageOptions(filterOption("workflowId", "Filter by workflow ID")),
 	})
@@ -220,13 +259,18 @@ func listVersions(r *Repo) server.ServerTool {
 func getVersion(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "get_workflow_version",
+		Title:       "Get workflow version",
 		Description: "Get a Workflow version's build/registration status in the selected workspace.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			id, e := requiredID(q, "workflowVersionId")
 			if e != nil {
 				return nil, e
 			}
-			return r.GetVersion(ctx, id)
+			v, e := r.GetVersion(ctx, id)
+			if e != nil {
+				return nil, e
+			}
+			return summarizeVersion(*v), nil
 		},
 		Options: []mcp.ToolOption{
 			idOption("workflowVersionId", "Workflow version ID"),
@@ -239,6 +283,7 @@ func taskFilters() []mcp.ToolOption {
 func listTasks(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "list_workflow_tasks",
+		Title:       "List workflow tasks",
 		Description: "Discover registered tasks, their IDs and versions in the selected workspace. Use nextCursor for another page.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			p := &client.ListTasksParams{}
@@ -264,6 +309,7 @@ func listTasks(r *Repo) server.ServerTool {
 func getTask(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "get_workflow_task",
+		Title:       "Get workflow task",
 		Description: "Get a registered task's name, workflow ID and version ID in the selected workspace.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			id, e := requiredID(q, "taskId")
@@ -280,7 +326,8 @@ func getTask(r *Repo) server.ServerTool {
 func listRuns(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "list_workflow_runs",
-		Description: "List task runs with status, attempts and parent/root relationships. A page is not the entire history. The API does not support status/time filters here. Use get_workflow_run for errors and get_workflow_run_results for results.",
+		Title:       "List workflow task runs",
+		Description: "List task runs with status, attempts and parent/root relationships. A page is not the entire history. The API does not support status/time filters here. Use get_workflow_run for errors and small inline results, and get_workflow_run_results for large or per-attempt results.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			p := &client.ListTaskRunsParams{}
 			var e error
@@ -308,7 +355,8 @@ func listRuns(r *Repo) server.ServerTool {
 func getRun(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "get_workflow_run",
-		Description: "Inspect a task run's status, errors and all attempts (zero-indexed), plus parent/root relationships. Errors are capped at 4 KiB each with errorTruncated flags. Inputs/results are omitted. Use get_workflow_run_results for results. Report attempts as returned; retries and timestamps alone do not prove how many attempts ran or how long they queued. Task failure is data, not a tool failure.",
+		Title:       "Get workflow task run",
+		Description: "Inspect a task run's status, workflowId, workflowVersionId, errors (capped at 4 KiB with errorTruncated), attempts (zero-indexed), and parent/root IDs. Omits input; terminal results <=4 KiB are returned inline (otherwise resultsTruncated=true; use get_workflow_run_results). Logs: list_logs(resource=[workflowId], taskRun=[taskRunId]). Task failure is data, not a tool error.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			id, e := requiredID(q, "taskRunId")
 			if e != nil {
@@ -328,6 +376,7 @@ func getRun(r *Repo) server.ServerTool {
 func getResults(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "get_workflow_run_results",
+		Title:       "Get workflow task run results",
 		Description: "Read a terminal run's or attempt's results as paged JSON text, preserving arrays and integers exactly. Nonterminal states return ready=false, not a final result. Concatenate content pages, passing nextOffset and sha256 on each follow-up; nextOffset=null marks the end. Do not unwrap the API's results array or infer success from ready=true: inspect status. Failed/canceled runs may have null/empty results.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			id, e := requiredID(q, "taskRunId")

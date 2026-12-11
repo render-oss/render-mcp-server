@@ -28,7 +28,7 @@ var workflowAutoDeploy = mcpserver.EnumValuesFromClientType(workflowclient.Commi
 
 func writeTool(spec toolSpec) server.ServerTool {
 	options := append([]mcp.ToolOption{mcp.WithDescription(spec.Description), mcp.WithToolAnnotation(mcp.ToolAnnotation{
-		ReadOnlyHint: pointers.From(false), DestructiveHint: pointers.From(spec.Destructive),
+		Title: spec.Title, ReadOnlyHint: pointers.From(false), DestructiveHint: pointers.From(spec.Destructive),
 		IdempotentHint: pointers.From(false), OpenWorldHint: pointers.From(true),
 	})}, spec.Options...)
 	tool := mcp.NewTool(spec.Name, options...)
@@ -36,7 +36,7 @@ func writeTool(spec toolSpec) server.ServerTool {
 		for key := range q.GetArguments() {
 			if key != "workspaceId" {
 				if _, ok := tool.InputSchema.Properties[key]; !ok {
-					return mcp.NewToolResultError("unsupported Workflows parameter; use the tool's declared inputs"), nil
+					return mcp.NewToolResultError("unsupported Workflows parameter: " + key + "; use the tool's declared inputs"), nil
 				}
 			}
 		}
@@ -56,8 +56,15 @@ func createWorkflow(r *Repo) server.ServerTool {
 	// Match create_web_service: this creates a new resource, rather than replacing
 	// an existing deployment. The separately exposed version tool is destructive.
 	return writeTool(toolSpec{
-		Name:        "create_workflow",
-		Description: "Create a real workflow in the selected workspace from a Git repository Render can clone. The configuration request is limited to 256 KiB. Automatic deployment defaults to commit; creation starts the initial build unless autoDeploy is off. Do not immediately call create_workflow_version after creation. Use list_workflow_versions and get_workflow_version to check readiness. A timeout does not prove creation failed; reconcile with list_workflows before retrying. Task execution is separate.",
+		Name:  "create_workflow",
+		Title: "Create workflow",
+		Description: "Create a Render Workflow from a Git repository in the selected workspace. " +
+			"Requires the Render SDK in the repo or deployment fails with registration_failed: " +
+			"node uses @renderinc/sdk (@renderinc/sdk/workflows flow()/task()); " +
+			"python (3.11+) uses the render package (Workflows(), @app.flow/@app.task, app.start()). " +
+			"Scaffold with `render workflows init`; docs: https://render.com/docs/workflows-defining.md. " +
+			"Push local commits first; private repos need Git Deployment Credentials (https://dashboard.render.com/u/settings#account-security). " +
+			"Starts the initial build unless autoDeploy is off; check readiness with list_workflow_versions.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			body, err := createWorkflowInput(q)
 			if err != nil {
@@ -71,16 +78,16 @@ func createWorkflow(r *Repo) server.ServerTool {
 			return r.Create(ctx, body)
 		},
 		Options: []mcp.ToolOption{
-			idOption("name", "Name of the new workflow; must not be blank"),
-			idOption("repo", "Git repository URL Render can clone. Pass its branch separately; do not include credentials in the URL"),
-			mcp.WithString("runtime", mcp.Required(), mcp.Enum(workflowRuntimes...), mcp.Description("Workflow language runtime: node (TypeScript/JavaScript) or python")),
-			idOption("buildCommand", "Command that installs dependencies and builds the workflow; must not be blank"),
-			idOption("runCommand", "Command that registers the workflow's tasks; must not be blank"),
-			filterOption("branch", "Repository branch; omit to use the repository's default branch"),
-			filterOption("rootDir", "Repository subdirectory containing the workflow; omit to use the repository root"),
-			mcp.WithString("region", mcp.Enum(mcpserver.RegionEnumValues()...), mcp.DefaultString(string(workflowclient.Oregon)), mcp.Description("Workflow region; defaults to oregon")),
-			mcp.WithString("autoDeploy", mcp.Enum(workflowAutoDeploy...), mcp.Description("commit deploys on pushes, checksPass waits for repository checks, off requires a manual deploy. Omit for Render's commit default. Creation starts an initial build for commit or checksPass. Sent to the API as autoDeployTrigger")),
-			mcp.WithArray("envVars", mcp.Description("Environment variables for builds and task execution, as key/value objects. Empty values are allowed. No fromDatabase or generateValue inputs"), mcp.Items(map[string]any{
+			idOption("name", "Workflow name"),
+			idOption("repo", "Git repository URL (https://..., without credentials or branch)"),
+			mcp.WithString("runtime", mcp.Required(), mcp.Enum(workflowRuntimes...), mcp.Description("Language runtime: node or python")),
+			idOption("buildCommand", "Build/install command (e.g. 'npm install && npm run build' or 'pip install -r requirements.txt')"),
+			idOption("runCommand", "Entrypoint command that registers flows/tasks (e.g. 'npx tsx src/main.ts', 'node dist/index.js', or 'python main.py')"),
+			filterOption("branch", "Git branch (defaults to repository default)"),
+			filterOption("rootDir", "Repository subdirectory (defaults to root)"),
+			mcp.WithString("region", mcp.Enum(mcpserver.RegionEnumValues()...), mcp.DefaultString(string(workflowclient.Oregon)), mcp.Description("Region (defaults to oregon)")),
+			mcp.WithString("autoDeploy", mcp.Enum(workflowAutoDeploy...), mcp.Description("commit (default, deploys on push), checksPass, or off (manual). Sent as autoDeployTrigger")),
+			mcp.WithArray("envVars", mcp.Description("Environment variables as key/value objects (empty values allowed; no fromDatabase/generateValue)"), mcp.Items(map[string]any{
 				"type": "object", "additionalProperties": false, "required": []string{"key", "value"},
 				"properties": map[string]any{"key": map[string]any{"type": "string"}, "value": map[string]any{"type": "string"}},
 			})),
@@ -173,10 +180,121 @@ func createWorkflowInput(q mcp.CallToolRequest) (client.CreateWorkflowJSONReques
 	return body, nil
 }
 
+func updateWorkflow(r *Repo) server.ServerTool {
+	return writeTool(toolSpec{
+		Name:  "update_workflow",
+		Title: "Update workflow",
+		Description: "Partially update an existing Render Workflow's configuration (omitted fields stay unchanged; pass at least one field besides workflowId). " +
+			"Build/run config changes apply on the next version deploy (call create_workflow_version to redeploy immediately).",
+		Destructive: true,
+		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
+			id, err := requiredID(q, "workflowId")
+			if err != nil {
+				return nil, err
+			}
+			body, err := updateWorkflowInput(q)
+			if err != nil {
+				return nil, err
+			}
+			return r.Update(ctx, id, body)
+		},
+		Options: []mcp.ToolOption{
+			idOption("workflowId", "Workflow ID"),
+			filterOption("name", "New workflow name"),
+			filterOption("repo", "New Git repository URL (https://...)"),
+			filterOption("branch", "New Git branch (empty string resets to default)"),
+			filterOption("rootDir", "New repository subdirectory (empty string clears to root)"),
+			mcp.WithString("runtime", mcp.Enum(workflowRuntimes...), mcp.Description("New runtime: node or python")),
+			filterOption("buildCommand", "New build/install command"),
+			filterOption("runCommand", "New entrypoint command"),
+			mcp.WithString("autoDeploy", mcp.Enum(workflowAutoDeploy...), mcp.Description("commit, checksPass, or off. Sent as autoDeployTrigger")),
+		},
+	})
+}
+
+func updateWorkflowInput(q mcp.CallToolRequest) (client.UpdateWorkflowJSONRequestBody, error) {
+	var body client.UpdateWorkflowJSONRequestBody
+	var err error
+	changed := false
+
+	if body.Name, err = optionalString(q, "name"); err != nil {
+		return body, err
+	}
+	if body.Name != nil {
+		changed = true
+	}
+	if body.RunCommand, err = optionalString(q, "runCommand"); err != nil {
+		return body, err
+	}
+	if body.RunCommand != nil {
+		changed = true
+	}
+	trigger, err := optionalString(q, "autoDeploy")
+	if err != nil {
+		return body, err
+	}
+	if trigger != nil {
+		value := workflowclient.AutoDeployTrigger(*trigger)
+		if !value.Valid() || !slices.Contains(workflowAutoDeploy, *trigger) {
+			return body, fmt.Errorf("autoDeploy must be one of %s", strings.Join(workflowAutoDeploy, ", "))
+		}
+		body.AutoDeployTrigger = &value
+		changed = true
+	}
+
+	var build workflowclient.BuildConfigUpdate
+	buildChanged := false
+	if build.Repo, err = optionalString(q, "repo"); err != nil {
+		return body, err
+	}
+	if build.Repo != nil {
+		buildChanged = true
+	}
+	if build.Branch, err = optionalClearableString(q, "branch"); err != nil {
+		return body, err
+	}
+	if build.Branch != nil {
+		buildChanged = true
+	}
+	if build.RootDir, err = optionalClearableString(q, "rootDir"); err != nil {
+		return body, err
+	}
+	if build.RootDir != nil {
+		buildChanged = true
+	}
+	if build.BuildCommand, err = optionalString(q, "buildCommand"); err != nil {
+		return body, err
+	}
+	if build.BuildCommand != nil {
+		buildChanged = true
+	}
+	runtime, err := optionalString(q, "runtime")
+	if err != nil {
+		return body, err
+	}
+	if runtime != nil {
+		value := workflowclient.Runtime(*runtime)
+		if !value.Valid() || !slices.Contains(workflowRuntimes, *runtime) {
+			return body, fmt.Errorf("runtime must be one of %s", strings.Join(workflowRuntimes, ", "))
+		}
+		build.Runtime = &value
+		buildChanged = true
+	}
+	if buildChanged {
+		body.BuildConfig = &build
+		changed = true
+	}
+	if !changed {
+		return body, errors.New("provide at least one field to update (name, repo, branch, rootDir, runtime, buildCommand, runCommand, or autoDeploy)")
+	}
+	return body, nil
+}
+
 func createWorkflowVersion(r *Repo) server.ServerTool {
 	return writeTool(toolSpec{
 		Name:        "create_workflow_version",
-		Description: "Request a new deployment of an existing workflow. This changes which version subsequent task runs use once ready; it does not start a task run. Skip after creation or a push when an automatic deployment is already expected: commit starts on pushes, checksPass waits for repository checks. Use for manual deployment when autoDeploy is off, an explicitly requested redeploy, or a chosen commit. Returns acceptance, not readiness; follow with get_workflow_version or list_workflow_versions. Do not automatically retry a timed-out or disconnected request.",
+		Title:       "Create workflow version",
+		Description: "Deploy a new version of an existing workflow (does not start a task run). Skip after create_workflow or a push when autoDeploy already triggers a build; use for autoDeploy=off, a manual redeploy, or a specific commit. Returns acceptance; poll get_workflow_version for readiness.",
 		Destructive: true,
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			id, err := requiredID(q, "workflowId")
@@ -190,8 +308,70 @@ func createWorkflowVersion(r *Repo) server.ServerTool {
 			return r.CreateVersion(ctx, client.CreateWorkflowVersionJSONRequestBody{WorkflowId: id, Commit: commit})
 		},
 		Options: []mcp.ToolOption{
-			idOption("workflowId", "Exact ID of the workflow to deploy in the selected workspace"),
-			filterOption("commit", "Git commit to deploy; omit to deploy the linked branch's current commit"),
+			idOption("workflowId", "Workflow ID"),
+			filterOption("commit", "Git commit to deploy (defaults to linked branch HEAD)"),
+		},
+	})
+}
+
+func startTaskRun(r *Repo) server.ServerTool {
+	return writeTool(toolSpec{
+		Name:  "start_task_run",
+		Title: "Start task run",
+		Description: "Start a task run by task ID (tsk-...) from list_workflow_tasks or slug (workflow-slug/task-name[:version]); runs user code, so only invoke when asked. " +
+			"Unversioned slugs use the latest ready version (wait for get_workflow_version=ready after deploys). " +
+			"Returns a pending run; poll get_workflow_run until terminal.",
+		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
+			id, err := requiredID(q, "task")
+			if err != nil {
+				return nil, err
+			}
+			body := client.CreateTaskJSONRequestBody{Task: id}
+			if body.IdempotencyKey, err = optionalString(q, "idempotencyKey"); err != nil {
+				return nil, err
+			}
+			if err = taskInput(q, &body.Input); err != nil {
+				return nil, err
+			}
+			return r.StartTaskRun(ctx, body)
+		},
+		Options: []mcp.ToolOption{
+			idOption("task", "Task ID (tsk-...) or slug (workflow-slug/task-name[:version]); use ID or :version to pin a version"),
+			mcp.WithAny("input", mcp.Description("Positional args (array) or named args (object); omit if none")),
+			filterOption("idempotencyKey", "Recommended: fresh UUID; retry timeouts with the same key (24h dedup, workflow-scoped)"),
+		},
+	})
+}
+
+func taskInput(q mcp.CallToolRequest, input *workflowclient.TaskData) error {
+	raw, ok := q.GetArguments()["input"]
+	if !ok || raw == nil {
+		return input.FromTaskData0(workflowclient.TaskData0{})
+	}
+	switch v := raw.(type) {
+	case []any:
+		return input.FromTaskData0(v)
+	case map[string]any:
+		return input.FromTaskData1(v)
+	}
+	return errors.New("input must be an array of positional arguments or an object of named arguments")
+}
+
+func cancelTaskRun(r *Repo) server.ServerTool {
+	return writeTool(toolSpec{
+		Name:        "cancel_task_run",
+		Title:       "Cancel task run",
+		Description: "Request cancellation of an in-progress task run in the selected workspace. Cancellation stops the task run and cannot be undone. Returns once the request is accepted; poll get_workflow_run until the status is canceled.",
+		Destructive: true,
+		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
+			id, err := requiredID(q, "taskRunId")
+			if err != nil {
+				return nil, err
+			}
+			return r.CancelTaskRun(ctx, id)
+		},
+		Options: []mcp.ToolOption{
+			idOption("taskRunId", "Task run ID"),
 		},
 	})
 }

@@ -22,6 +22,7 @@ import (
 
 type flowFixture struct {
 	owner, runStatus, runResults string
+	versionStatus                string
 	flows                        string
 	steps                        string
 	startStatus                  int
@@ -33,9 +34,10 @@ type flowFixture struct {
 func newFlowFixture() *flowFixture {
 	return &flowFixture{
 		owner: "tea-a", runStatus: "succeeded", runResults: `[12345678901234567890,"é"]`,
-		flows:       `[{"flow":{"id":"flw-a","name":"hello","workflowId":"wfl-a","workflowVersionId":"wfv-a"},"cursor":"next"}]`,
-		steps:       `{"steps":[{"seq":0,"stepKey":"k","type":"detached","status":"succeeded","childTaskRunId":"trn-c","startedAt":"2026-10-30T00:00:00Z"}],"cursor":"next","hasMore":true}`,
-		startStatus: http.StatusAccepted, startBody: `{"id":"frn-new","flowId":"flw-a","status":"pending"}`,
+		versionStatus: "ready",
+		flows:         `[{"flow":{"id":"flw-a","name":"hello","workflowId":"wfl-a","workflowVersionId":"wfv-a"},"cursor":"next"}]`,
+		steps:         `{"steps":[{"seq":0,"stepKey":"k","type":"detached","status":"succeeded","childTaskRunId":"trn-c","startedAt":"2026-10-30T00:00:00Z"}],"cursor":"next","hasMore":true}`,
+		startStatus:   http.StatusAccepted, startBody: `{"id":"frn-new","flowId":"flw-a","status":"pending"}`,
 	}
 }
 
@@ -44,8 +46,10 @@ func (f *flowFixture) handler(t *testing.T) http.HandlerFunc {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /workflows/wfl-a":
 			fmt.Fprintf(w, `{"id":"wfl-a","ownerId":%q,"slug":"my-wf"}`, f.owner)
+		case "GET /workflowversions/wfv-a":
+			fmt.Fprintf(w, `{"id":"wfv-a","workflowId":"wfl-a","name":"v1","status":%q}`, f.versionStatus)
 		case "GET /flows/flw-a":
-			fmt.Fprint(w, `{"id":"flw-a","name":"hello","workflowId":"wfl-a"}`)
+			fmt.Fprint(w, `{"id":"flw-a","name":"hello","workflowId":"wfl-a","workflowVersionId":"wfv-a"}`)
 		case "GET /flows":
 			require.Equal(t, "tea-a", r.URL.Query().Get("ownerId"))
 			fmt.Fprint(w, f.flows)
@@ -112,14 +116,25 @@ func TestFlowLookupsEnforceWorkspace(t *testing.T) {
 }
 
 func TestListFlowsAddsSlug(t *testing.T) {
+	var query atomic.Value
 	f := newFlowFixture()
+	base := f.handler(t)
+	c := fixtureClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/flows" {
+			query.Store(r.URL.Query())
+		}
+		base(w, r)
+	})
 	got := decodeResult[struct {
 		Items      []map[string]any
 		NextCursor *string
-	}](t, invoke(t, fixtureClient(t, f.handler(t)), "list_flows", map[string]any{}))
+	}](t, invoke(t, c, "list_flows", map[string]any{"workflowId": "wfl-a"}))
 	require.Len(t, got.Items, 1)
 	require.Equal(t, "my-wf/hello", got.Items[0]["slug"])
 	require.Equal(t, "next", *got.NextCursor)
+	q := query.Load().(url.Values)
+	require.Equal(t, []string{"tea-a"}, q["ownerId"])
+	require.Equal(t, []string{"wfl-a"}, q["workflowId"])
 }
 
 func TestListFlowsSurvivesWorkflowLookupFailure(t *testing.T) {
@@ -338,12 +353,29 @@ func TestFlowRunOmitsInputAndBoundsErrors(t *testing.T) {
 	f := newFlowFixture()
 	text := resultText(t, invoke(t, fixtureClient(t, f.handler(t)), "get_flow_run", map[string]any{"flowRunId": "frn-a"}))
 	require.NotContains(t, text, "secret")
-	require.NotContains(t, text, "12345678901234567890")
+	require.Contains(t, text, `[12345678901234567890,"é"]`)
 	run := decodeResult[FlowRun](t, invoke(t, fixtureClient(t, f.handler(t)), "get_flow_run", map[string]any{"flowRunId": "frn-a"}))
+	require.Equal(t, "wfl-a", *run.WorkflowID)
+	require.Equal(t, "wfv-a", *run.WorkflowVersionID)
 	require.Equal(t, "boom", *run.Error)
+	require.False(t, run.ResultsTruncated)
+	require.Equal(t, `[12345678901234567890,"é"]`, string(run.Results))
 	require.Len(t, run.Attempts, 1)
 	require.True(t, run.Attempts[0].ErrorTruncated)
 	require.Len(t, *run.Attempts[0].Error, maxErrorBytes)
+
+	// Oversized terminal results are omitted with resultsTruncated=true.
+	f.runResults = `["` + strings.Repeat("a", maxInlineResultBytes+1) + `"]`
+	large := decodeResult[FlowRun](t, invoke(t, fixtureClient(t, f.handler(t)), "get_flow_run", map[string]any{"flowRunId": "frn-a"}))
+	require.True(t, large.ResultsTruncated)
+	require.Nil(t, large.Results)
+
+	// Non-terminal runs omit results without setting resultsTruncated.
+	f.runStatus = "running"
+	f.runResults = `["partial"]`
+	running := decodeResult[FlowRun](t, invoke(t, fixtureClient(t, f.handler(t)), "get_flow_run", map[string]any{"flowRunId": "frn-a"}))
+	require.False(t, running.ResultsTruncated)
+	require.Nil(t, running.Results)
 }
 
 func TestFlowRunBoundsErrorDetails(t *testing.T) {
@@ -545,42 +577,70 @@ func TestGetFlowRunStepIdentityAndErrors(t *testing.T) {
 func TestStartFlowRunRequestEncoding(t *testing.T) {
 	for _, tc := range []struct {
 		name string
+		flow string
 		args map[string]any
 		want string
 	}{
-		{"no input", map[string]any{}, `{"flow":"flw-a","input":[]}`},
-		{"positional", map[string]any{"input": []any{1.0, "a"}}, `{"flow":"flw-a","input":[1,"a"]}`},
-		{"named", map[string]any{"input": map[string]any{"n": 1.0}, "idempotencyKey": "key-1"}, `{"flow":"flw-a","input":{"n":1},"idempotencyKey":"key-1"}`},
+		{"no input", "flw-a", map[string]any{}, `{"flow":"flw-a","input":[]}`},
+		{"positional", "flw-a", map[string]any{"input": []any{1.0, "a"}}, `{"flow":"flw-a","input":[1,"a"]}`},
+		{"named", "flw-a", map[string]any{"input": map[string]any{"n": 1.0}, "idempotencyKey": "key-1"}, `{"flow":"flw-a","input":{"n":1},"idempotencyKey":"key-1"}`},
+		{"slug", "my-wf/hello", map[string]any{"input": []any{"hi"}}, `{"flow":"flw-a","input":["hi"]}`},
+		{"versioned slug", "my-wf/hello:v1", map[string]any{"input": []any{"hi"}}, `{"flow":"flw-a","input":["hi"]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFlowFixture()
-			tc.args["flow"] = "flw-a"
+			tc.args["flow"] = tc.flow
 			run := decodeResult[map[string]any](t, invoke(t, fixtureClient(t, f.handler(t)), "start_flow_run", tc.args))
 			require.Equal(t, "frn-new", run["id"])
 			require.EqualValues(t, 1, f.writes.Load())
 			require.JSONEq(t, tc.want, f.lastStart.Load().(string))
 		})
 	}
+
+	tool := startFlowRun(NewRepo(nil)).Tool
+	inputSchema := tool.InputSchema.Properties["input"].(map[string]any)
+	require.NotContains(t, inputSchema, "oneOf", "avoid oneOf/typeless array schemas rejected by OpenAI and Gemini MCP clients")
+	require.NotContains(t, inputSchema, "type")
+	require.NotContains(t, tool.InputSchema.Required, "idempotencyKey")
+	require.NotContains(t, tool.Description, "Always pass an idempotencyKey")
 }
 
 func TestStartFlowRunRejectsBeforeWriting(t *testing.T) {
+	multiFlowFallback := `[{"flow":{"id":"flw-a","name":"hello","workflowId":"wfl-a","workflowVersionId":"wfv-a"}},{"flow":{"id":"flw-b","name":"other","workflowId":"wfl-b","workflowVersionId":"wfv-b"}}]`
 	for _, tc := range []struct {
-		name string
-		args map[string]any
-		want string
+		name          string
+		flows         string
+		versionStatus string
+		owner         string
+		args          map[string]any
+		want          string
 	}{
-		{"missing flow", map[string]any{}, "flow"},
-		{"string input", map[string]any{"flow": "flw-a", "input": "x"}, "input must be"},
-		{"blank key", map[string]any{"flow": "flw-a", "idempotencyKey": " "}, "idempotencyKey"},
-		{"slug", map[string]any{"flow": "my-wf/hello"}, "flow ID"},
-		{"versioned slug", map[string]any{"flow": "my-wf/hello:v1"}, "flow ID"},
-		{"wrong resource", map[string]any{"flow": "tsk-a"}, "flow ID"},
-		{"empty ID", map[string]any{"flow": "flw-"}, "flow ID"},
-		{"ID with version", map[string]any{"flow": "flw-a:v1"}, "flow ID"},
-		{"oversized input", map[string]any{"flow": "flw-a", "input": []any{strings.Repeat("x", maxWriteRequestBytes)}}, "256 KiB"},
+		{"missing flow", "", "", "tea-a", map[string]any{}, "flow"},
+		{"string input", "", "", "tea-a", map[string]any{"flow": "flw-a", "input": "x"}, "input must be"},
+		{"blank key", "", "", "tea-a", map[string]any{"flow": "flw-a", "idempotencyKey": " "}, "idempotencyKey"},
+		{"missing slug", "[]", "", "tea-a", map[string]any{"flow": "my-wf/missing"}, "was not found"},
+		{"mismatched workflow slug fallback (WOR-2261)", "", "", "tea-a", map[string]any{"flow": "other-wf/hello"}, "was not found"},
+		{"mismatched flow name fallback (WOR-2261)", "", "", "tea-a", map[string]any{"flow": "my-wf/typo"}, "was not found"},
+		{"mismatched version fallback (WOR-2261)", "", "", "tea-a", map[string]any{"flow": "my-wf/hello:v99"}, "was not found"},
+		{"multi-row unfiltered fallback (WOR-2261)", multiFlowFallback, "", "tea-a", map[string]any{"flow": "my-wf/hello"}, "was not found"},
+		{"unready version fallback for unversioned slug", "", "building", "tea-a", map[string]any{"flow": "my-wf/hello"}, "was not found"},
+		{"foreign workspace slug", "", "", "tea-other", map[string]any{"flow": "my-wf/hello"}, "tea-a"},
+		{"extra slash slug", "", "", "tea-a", map[string]any{"flow": "my-wf/hello/extra"}, "flow ID"},
+		{"empty version slug", "", "", "tea-a", map[string]any{"flow": "my-wf/hello:"}, "flow ID"},
+		{"wrong resource", "", "", "tea-a", map[string]any{"flow": "tsk-a"}, "flow ID"},
+		{"empty ID", "", "", "tea-a", map[string]any{"flow": "flw-"}, "flow ID"},
+		{"ID with version", "", "", "tea-a", map[string]any{"flow": "flw-a:v1"}, "flow ID"},
+		{"oversized input", "", "", "tea-a", map[string]any{"flow": "flw-a", "input": []any{strings.Repeat("x", maxWriteRequestBytes)}}, "256 KiB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFlowFixture()
+			f.owner = tc.owner
+			if tc.flows != "" {
+				f.flows = tc.flows
+			}
+			if tc.versionStatus != "" {
+				f.versionStatus = tc.versionStatus
+			}
 			result := invoke(t, fixtureClient(t, f.handler(t)), "start_flow_run", tc.args)
 			require.True(t, result.IsError)
 			require.Contains(t, resultText(t, result), tc.want)
@@ -602,6 +662,17 @@ func TestStartFlowRunFailureNamesIdempotencyKey(t *testing.T) {
 		require.NotContains(t, resultText(t, result), "secret")
 		require.EqualValues(t, 1, f.writes.Load(), "writes are never retried")
 	}
+
+	// Deterministic 4xx validation errors surface safe messages without falsely
+	// claiming the run may have started.
+	f := newFlowFixture()
+	f.startStatus = http.StatusBadRequest
+	f.startBody = `{"message":"input does not match flow signature"}`
+	result := invoke(t, fixtureClient(t, f.handler(t)), "start_flow_run", map[string]any{"flow": "flw-a", "idempotencyKey": "key-1"})
+	require.True(t, result.IsError)
+	require.Contains(t, resultText(t, result), "HTTP 400")
+	require.Contains(t, resultText(t, result), "input does not match flow signature")
+	require.NotContains(t, resultText(t, result), "may already have started")
 }
 
 func TestCancelFlowRun(t *testing.T) {

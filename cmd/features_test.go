@@ -40,7 +40,10 @@ func TestWorkflowWritesAreAlwaysRegistered(t *testing.T) {
 		names = append(names, tool.Tool.Name)
 		require.Contains(t, tool.Tool.InputSchema.Properties, "workspaceId")
 	}
-	require.Subset(t, names, []string{"create_workflow", "create_workflow_version", "start_flow_run", "cancel_flow_run"})
+	require.Subset(t, names, []string{
+		"create_workflow", "update_workflow", "create_workflow_version",
+		"start_task_run", "cancel_task_run", "start_flow_run", "cancel_flow_run",
+	})
 }
 
 func TestDurability21FeatureReachesFlowTools(t *testing.T) {

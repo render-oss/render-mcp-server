@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	workflowclient "github.com/render-oss/render-mcp-server/pkg/client/workflows"
@@ -22,6 +23,14 @@ type VersionCreation struct {
 	Accepted   bool                            `json:"accepted"`
 	Version    *workflowclient.WorkflowVersion `json:"version,omitempty"`
 	NextStep   string                          `json:"nextStep"`
+}
+
+// TaskRunCancellation reports that cancellation was requested, not that the
+// run has stopped.
+type TaskRunCancellation struct {
+	TaskRunID string `json:"taskRunId"`
+	Requested bool   `json:"requested"`
+	NextStep  string `json:"nextStep"`
 }
 
 func checkWriteRequest(ctx context.Context, body any) error {
@@ -49,12 +58,35 @@ func (r *Repo) Create(ctx context.Context, body client.CreateWorkflowJSONRequest
 		return nil, err
 	}
 	resp, err := r.client.CreateWorkflowWithResponse(ctx, body)
-	if err = checkWriteResponse(resp, err, false); err != nil {
+	if err = checkWriteResponse(resp, err, http.StatusCreated); err != nil {
 		return nil, createOutcomeError(err)
 	}
 	value, err := json200(resp.JSON201, resp.Body)
 	if err != nil || value.Id == "" || value.OwnerId != body.OwnerId {
 		return nil, createOutcomeError(errors.New("Workflows API returned invalid workflow identity or JSON"))
+	}
+	return &value, nil
+}
+
+func (r *Repo) Update(ctx context.Context, workflowID string, body client.UpdateWorkflowJSONRequestBody) (*workflowclient.Workflow, error) {
+	if err := checkWriteRequest(ctx, body); err != nil {
+		return nil, err
+	}
+	// GetWorkflow verifies the exact ID and workspace owner before PATCH.
+	existing, err := r.GetWorkflow(ctx, workflowID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	resp, err := r.client.UpdateWorkflowWithResponse(ctx, workflowID, body)
+	if err = checkWriteResponse(resp, err, http.StatusOK); err != nil {
+		return nil, updateOutcomeError(err)
+	}
+	value, err := json200(resp.JSON200, resp.Body)
+	if err != nil || value.Id != workflowID || value.OwnerId != existing.OwnerId {
+		return nil, updateOutcomeError(errors.New("Workflows API returned invalid workflow identity or JSON"))
 	}
 	return &value, nil
 }
@@ -71,7 +103,7 @@ func (r *Repo) CreateVersion(ctx context.Context, body client.CreateWorkflowVers
 		return nil, err
 	}
 	resp, err := r.client.CreateWorkflowVersionWithResponse(ctx, body)
-	if err = checkWriteResponse(resp, err, true); err != nil {
+	if err = checkWriteResponse(resp, err, http.StatusCreated, http.StatusAccepted); err != nil {
 		return nil, versionOutcomeError(err)
 	}
 	data := resp.Body
@@ -92,18 +124,79 @@ func (r *Repo) CreateVersion(ctx context.Context, body client.CreateWorkflowVers
 	return result, nil
 }
 
-func createOutcomeError(err error) error {
-	return fmt.Errorf("%w; a workflow may already exist. Use list_workflows in this workspace to reconcile before retrying; do not automatically repeat creation", err)
-}
-func versionOutcomeError(err error) error {
-	return fmt.Errorf("%w; a deployment may already have started. Use list_workflow_versions for this workflow to reconcile before retrying; do not automatically repeat deployment", err)
+func (r *Repo) StartTaskRun(ctx context.Context, body client.CreateTaskJSONRequestBody) (*workflowclient.TaskRun, error) {
+	if err := checkWriteRequest(ctx, body); err != nil {
+		return nil, err
+	}
+	task, err := r.resolveTask(ctx, body.Task)
+	if err != nil {
+		return nil, err
+	}
+	body.Task = task.Id
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	resp, err := r.client.CreateTaskWithResponse(ctx, body)
+	if err = checkWriteResponse(resp, err, http.StatusAccepted, http.StatusCreated); err != nil {
+		return nil, startTaskOutcomeError(err)
+	}
+	run, err := json200(resp.JSON202, resp.Body)
+	if err != nil || run.Id == "" {
+		return nil, startTaskOutcomeError(errors.New("Workflows API returned invalid task run identity or JSON"))
+	}
+	return &run, nil
 }
 
-// checkWriteResponse maps write failures without returning upstream bodies,
-// unlike the shared API error helpers. Creation returns 201. Version
-// deployment currently returns 201 JSON in the backend, while the published
-// contract permits an empty 202 acceptance.
-func checkWriteResponse(resp apiResponse, requestErr error, allowAccepted bool) error {
+func (r *Repo) CancelTaskRun(ctx context.Context, id string) (*TaskRunCancellation, error) {
+	run, err := r.getTaskRunSummary(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if terminal(run.Status) {
+		return nil, fmt.Errorf("task run is already %s; there is nothing to cancel", run.Status)
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	resp, err := r.client.CancelTaskRunWithResponse(ctx, id)
+	if err != nil {
+		return nil, errors.New("Workflows cancel request failed; outcome unknown. Use get_workflow_run to check the status")
+	}
+	if resp.StatusCode() != http.StatusNoContent {
+		return nil, statusErrorFromResponse(resp)
+	}
+	return &TaskRunCancellation{TaskRunID: id, Requested: true,
+		NextStep: "Use get_workflow_run to confirm the status becomes canceled. Cancellation is not instant."}, nil
+}
+
+func createOutcomeError(err error) error {
+	if isDeterministicClientError(err) {
+		return err
+	}
+	return fmt.Errorf("%w; a workflow may already exist. Use list_workflows in this workspace to reconcile before retrying; do not automatically repeat creation", err)
+}
+func updateOutcomeError(err error) error {
+	if isDeterministicClientError(err) {
+		return err
+	}
+	return fmt.Errorf("%w; the update may already have been applied. Use get_workflow to inspect current settings before retrying", err)
+}
+func versionOutcomeError(err error) error {
+	if isDeterministicClientError(err) {
+		return err
+	}
+	return fmt.Errorf("%w; a deployment may already have started. Use list_workflow_versions for this workflow to reconcile before retrying; do not automatically repeat deployment", err)
+}
+func startTaskOutcomeError(err error) error {
+	if isDeterministicClientError(err) {
+		return err
+	}
+	return fmt.Errorf("%w; the task run may already have started. Retry with the same idempotencyKey to get that run instead of a second one, or use list_workflow_runs to reconcile", err)
+}
+
+// checkWriteResponse maps write failures without leaking secrets or arbitrary
+// bodies, while surfacing bounded JSON validation messages on safe 4xx errors.
+func checkWriteResponse(resp apiResponse, requestErr error, allowedStatuses ...int) error {
 	if requestErr != nil {
 		switch {
 		case errors.Is(requestErr, context.Canceled):
@@ -117,8 +210,8 @@ func checkWriteResponse(resp apiResponse, requestErr error, allowAccepted bool) 
 		}
 		return errors.New("Workflows write response unavailable; outcome unknown")
 	}
-	if status := resp.StatusCode(); status != http.StatusCreated && !(allowAccepted && status == http.StatusAccepted) {
-		return fmt.Errorf("Workflows API returned HTTP %d", status)
+	if !slices.Contains(allowedStatuses, resp.StatusCode()) {
+		return statusErrorFromResponse(resp)
 	}
 	return nil
 }

@@ -70,11 +70,15 @@ func (r *Repo) listFlowSummaries(ctx context.Context, p *client.ListFlowsParams)
 func listFlows(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "list_flows",
-		Description: "Discover registered flows, their IDs and slugs in the selected workspace. Flows whose workflow cannot be retrieved are omitted. Each workflow version registers its own flows, so the same name can appear once per version. Filter by workflowVersionId to choose a version, then pass the flow's id (flw-...) to start_flow_run. Use nextCursor for another page, even if this page is empty.",
+		Title:       "List flows",
+		Description: "Discover registered flows, their IDs and slugs in the selected workspace. Flows whose workflow cannot be retrieved are omitted. Each workflow version registers its own flows, so the same name can appear once per version. Filter by workflowId or workflowVersionId to choose a workflow or version, then pass the flow's id (flw-...) or slug to start_flow_run. Use nextCursor for another page, even if this page is empty.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			p := &client.ListFlowsParams{}
 			var e error
 			if p.Limit, p.Cursor, e = pagination(q); e != nil {
+				return nil, e
+			}
+			if p.WorkflowId, e = one(q, "workflowId"); e != nil {
 				return nil, e
 			}
 			if p.WorkflowVersionId, e = one(q, "workflowVersionId"); e != nil {
@@ -86,12 +90,17 @@ func listFlows(r *Repo) server.ServerTool {
 			v, c, e := r.listFlowSummaries(ctx, p)
 			return page(v, c), e
 		},
-		Options: pageOptions(filterOption("workflowVersionId", "Filter by workflow version ID, for example a version from create_workflow_version"), filterOption("flowSlug", "Filter by workflow-slug/flow-name, optionally :version")),
+		Options: pageOptions(
+			filterOption("workflowId", "Filter by workflow ID"),
+			filterOption("workflowVersionId", "Filter by workflow version ID, for example a version from create_workflow_version"),
+			filterOption("flowSlug", "Filter by workflow-slug/flow-name, optionally :version"),
+		),
 	})
 }
 func getFlow(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "get_flow",
+		Title:       "Get flow",
 		Description: "Get a registered flow's name, workflow ID and version ID in the selected workspace.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			id, e := requiredID(q, "flowId")
@@ -109,7 +118,8 @@ func listFlowRuns(r *Repo, opts Options) server.ServerTool {
 	statuses := flowRunStatuses(opts)
 	return readTool(toolSpec{
 		Name:        "list_flow_runs",
-		Description: "List flow runs with status and timestamps. A page is not the entire history. Use get_flow_run for errors and attempts, get_flow_run_results for results, and list_flow_run_steps for steps.",
+		Title:       "List flow runs",
+		Description: "List flow runs with status and timestamps. A page is not the entire history. Use get_flow_run for errors, attempts, and small inline results, get_flow_run_results for large results, and list_flow_run_steps for steps.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			p := &client.ListFlowRunsParams{}
 			var e error
@@ -148,7 +158,8 @@ func listFlowRuns(r *Repo, opts Options) server.ServerTool {
 func getFlowRun(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "get_flow_run",
-		Description: "Inspect a flow run's status, error, error details and attempts (zero-indexed). A flow run gets a new attempt when it resumes after its process is interrupted; it replays completed steps rather than rerunning them. Errors and error-details text fields are capped at 4 KiB each, with errorTruncated and errorDetailsTruncated flags. Inputs and results are omitted: use get_flow_run_results for results, list_flow_run_steps for steps, and list_logs with the workflow ID as resource and this ID as taskRun for logs. Poll this tool to wait for a run started with start_flow_run. Flow failure is data, not a tool failure.",
+		Title:       "Get flow run",
+		Description: "Inspect a flow run's status, workflowId, workflowVersionId, error/errorDetails (capped at 4 KiB with *Truncated flags), and attempts (zero-indexed; resumes replay completed steps). Omits input; terminal results <=4 KiB are returned inline (otherwise resultsTruncated=true; use get_flow_run_results). Steps: list_flow_run_steps. Logs: list_logs(resource=[workflowId], taskRun=[flowRunId]). Flow failure is data, not a tool error.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			id, e := requiredID(q, "flowRunId")
 			if e != nil {
@@ -168,6 +179,7 @@ func getFlowRun(r *Repo) server.ServerTool {
 func getFlowRunResults(r *Repo) server.ServerTool {
 	return readTool(toolSpec{
 		Name:        "get_flow_run_results",
+		Title:       "Get flow run results",
 		Description: "Read a terminal flow run's results as paged JSON text, preserving arrays and integers exactly. Nonterminal runs return ready=false, not a final result. Concatenate content pages, passing nextOffset and sha256 on each follow-up; nextOffset=null marks the end. Do not infer success from ready=true: inspect status. Failed and canceled runs may have null or empty results.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			id, e := requiredID(q, "flowRunId")
@@ -211,6 +223,7 @@ func listFlowRunSteps(r *Repo, opts Options) server.ServerTool {
 	}
 	return readTool(toolSpec{
 		Name:        "list_flow_run_steps",
+		Title:       "List flow run steps",
 		Description: description,
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			id, e := requiredID(q, "flowRunId")
@@ -234,6 +247,7 @@ func getFlowRunStep(r *Repo, opts Options) server.ServerTool {
 	}
 	return readTool(toolSpec{
 		Name:        "get_flow_run_step",
+		Title:       "Get flow run step",
 		Description: description,
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			id, e := requiredID(q, "flowRunId")
@@ -263,8 +277,11 @@ func getFlowRunStep(r *Repo, opts Options) server.ServerTool {
 
 func startFlowRun(r *Repo) server.ServerTool {
 	return writeTool(toolSpec{
-		Name:        "start_flow_run",
-		Description: "Start a flow run in the selected workspace using an exact flow ID from list_flows. This runs the user's code, so start a run only when asked to. The ID selects a registered workflow version; it does not automatically select the latest version. After create_workflow_version, wait until get_workflow_version reports the new version ready, then use list_flows with that workflowVersionId to find its flow ID. Returns the new run, which starts pending; poll get_flow_run until it is terminal, then read get_flow_run_results, list_flow_run_steps, and list_logs. Always pass an idempotencyKey. If the call times out or disconnects, retry with the same key to get the same run, never without one.",
+		Name:  "start_flow_run",
+		Title: "Start flow run",
+		Description: "Start a flow run by flow ID (flw-...) or slug (workflow-slug/flow-name[:version]) from list_flows; runs user code, so only invoke when asked. " +
+			"Unversioned slugs use the latest ready version (wait for get_workflow_version=ready after deploys). " +
+			"Returns a pending run; poll get_flow_run until terminal.",
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
 			id, err := requiredID(q, "flow")
 			if err != nil {
@@ -280,9 +297,9 @@ func startFlowRun(r *Repo) server.ServerTool {
 			return r.StartFlowRun(ctx, body)
 		},
 		Options: []mcp.ToolOption{
-			idOption("flow", "Exact flow ID (flw-...) returned as id by list_flows. Select the desired workflowVersionId when listing flows. Slugs are not accepted"),
-			mcp.WithAny("input", mcp.Description("The flow's arguments: an array for positional arguments or an object for named ones. Omit for a flow that takes none. The request is limited to 256 KiB")),
-			filterOption("idempotencyKey", "A fresh UUID for this run. Repeating it within 24 hours returns the first run instead of starting another, and ignores the repeated input. Keys are scoped to the workflow"),
+			idOption("flow", "Flow ID (flw-...) or slug (workflow-slug/flow-name[:version]); use ID or :version to pin a version"),
+			mcp.WithAny("input", mcp.Description("Positional args (array) or named args (object); omit if none")),
+			filterOption("idempotencyKey", "Recommended: fresh UUID; retry timeouts with the same key (24h dedup, workflow-scoped)"),
 		},
 	})
 }
@@ -308,6 +325,7 @@ func cancelFlowRun(r *Repo, opts Options) server.ServerTool {
 	}
 	return writeTool(toolSpec{
 		Name:        "cancel_flow_run",
+		Title:       "Cancel flow run",
 		Description: "Request cancellation of a " + states + " flow run. Cancellation stops the flow and cannot be undone. Returns once the request is accepted; poll get_flow_run until the status is canceled.",
 		Destructive: true,
 		Handler: func(ctx context.Context, q mcp.CallToolRequest) (any, error) {
@@ -318,7 +336,7 @@ func cancelFlowRun(r *Repo, opts Options) server.ServerTool {
 			return r.CancelFlowRun(ctx, id)
 		},
 		Options: []mcp.ToolOption{
-			idOption("flowRunId", "Exact ID of the flow run to cancel in the selected workspace"),
+			idOption("flowRunId", "Flow run ID"),
 		},
 	})
 }

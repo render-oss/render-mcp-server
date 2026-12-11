@@ -13,6 +13,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	blueprintclient "github.com/render-oss/render-mcp-server/pkg/client/blueprints"
+	workflowclient "github.com/render-oss/render-mcp-server/pkg/client/workflows"
 	"github.com/render-oss/render-mcp-server/pkg/config"
 	"github.com/render-oss/render-mcp-server/pkg/logging"
 	"github.com/render-oss/render-mcp-server/pkg/session"
@@ -747,7 +748,8 @@ func TestScopeToolsRejectsMissingMetricsResources(t *testing.T) {
 		expectedResourceCalls int
 	}{
 		{name: "known prefix", resourceID: "srv-missing", expectedResourceCalls: 1},
-		{name: "unknown prefix exhausts all lookups", resourceID: "zzz-missing", expectedResourceCalls: 3},
+		{name: "known workflow prefix", resourceID: "wfl-missing", expectedResourceCalls: 1},
+		{name: "unknown prefix exhausts all lookups", resourceID: "zzz-missing", expectedResourceCalls: 4},
 	}
 
 	for _, tt := range tests {
@@ -783,7 +785,7 @@ func TestScopeToolsRejectsMissingMetricsResources(t *testing.T) {
 func TestScopeToolsSkipsServiceLookupForBlankAndDatastoreIDs(t *testing.T) {
 	const workspaceID = "tea-valid"
 
-	for _, serviceID := range []string{"", "   ", "dpg-123456", "red-123456", " dpg-654321 "} {
+	for _, serviceID := range []string{"", "   ", "dpg-123456", "red-123456", " dpg-654321 ", "wfl-123456", " wfl-654321 "} {
 		t.Run(fmt.Sprintf("%q", serviceID), func(t *testing.T) {
 			ownerClient := &fakeOwnerClient{
 				owners: map[string]*client.Owner{
@@ -916,6 +918,7 @@ type fakeOwnerClient struct {
 	postgres      map[string]*client.PostgresDetail
 	keyValues     map[string]*client.KeyValueDetail
 	blueprints    map[string]*blueprintclient.BlueprintDetail
+	workflows     map[string]*workflowclient.Workflow
 	ownerErr      error
 	listErr       error
 	listLimits    []int
@@ -1078,6 +1081,32 @@ func (f *fakeOwnerClient) RetrieveBlueprintWithResponse(
 	}, nil
 }
 
+func (f *fakeOwnerClient) GetWorkflowWithResponse(
+	_ context.Context,
+	workflowID string,
+	_ ...client.RequestEditorFn,
+) (*client.GetWorkflowResponse, error) {
+	f.recordResourceCall()
+	if f.resourceErr != nil {
+		return nil, f.resourceErr
+	}
+	if f.forbidden[workflowID] {
+		return &client.GetWorkflowResponse{
+			HTTPResponse: &http.Response{StatusCode: http.StatusForbidden},
+		}, nil
+	}
+	wf, ok := f.workflows[workflowID]
+	if !ok {
+		return &client.GetWorkflowResponse{
+			HTTPResponse: &http.Response{StatusCode: http.StatusNotFound},
+		}, nil
+	}
+	return &client.GetWorkflowResponse{
+		JSON200:      wf,
+		HTTPResponse: &http.Response{StatusCode: http.StatusOK},
+	}, nil
+}
+
 func (f *fakeOwnerClient) totalCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1124,6 +1153,10 @@ func TestScopeToolsUsesNamedResourceWorkspaceWhenNoneSelected(t *testing.T) {
 			"dpg-a": {Owner: client.Owner{Id: "tea-a"}},
 			"dpg-b": {Owner: client.Owner{Id: "tea-b"}},
 		},
+		workflows: map[string]*workflowclient.Workflow{
+			"wfl-a": {Id: "wfl-a", OwnerId: "tea-a"},
+			"wfl-b": {Id: "wfl-b", OwnerId: "tea-b"},
+		},
 	}
 	tests := []struct {
 		name      string
@@ -1131,8 +1164,11 @@ func TestScopeToolsUsesNamedResourceWorkspaceWhenNoneSelected(t *testing.T) {
 		workspace string
 	}{
 		{name: "serviceId", args: map[string]interface{}{"serviceId": "srv-a"}, workspace: "tea-a"},
+		{name: "workflowId", args: map[string]interface{}{"workflowId": "wfl-a"}, workspace: "tea-a"},
 		{name: "metrics resourceId", args: map[string]interface{}{"resourceId": "dpg-b"}, workspace: "tea-b"},
+		{name: "workflow metrics resourceId", args: map[string]interface{}{"resourceId": "wfl-b"}, workspace: "tea-b"},
 		{name: "logs resources in one workspace", args: map[string]interface{}{"resource": []interface{}{"dpg-a", "srv-a"}}, workspace: "tea-a"},
+		{name: "workflow and service in logs resources", args: map[string]interface{}{"resource": []interface{}{"srv-a", "wfl-a"}}, workspace: "tea-a"},
 		{name: "cron job metrics resourceId", args: map[string]interface{}{"resourceId": "crn-a"}, workspace: "tea-a"},
 	}
 
@@ -1160,13 +1196,17 @@ func TestScopeToolsRefusesAmbiguousResourceWorkspace(t *testing.T) {
 		write    bool
 	}{
 		{name: "write tool", enabled: true, write: true, args: map[string]interface{}{"serviceId": "srv-a"}, wantErr: "no workspace selected"},
+		{name: "workflow write tool", enabled: true, write: true, args: map[string]interface{}{"workflowId": "wfl-a"}, wantErr: "no workspace selected"},
 		{name: "feature disabled", args: map[string]interface{}{"serviceId": "srv-a"}, wantErr: "no workspace selected"},
 		{name: "resource missing", enabled: true, args: map[string]interface{}{"serviceId": "srv-missing"}, wantErr: "srv-missing was not found", lookups: 1},
+		{name: "workflow missing", enabled: true, args: map[string]interface{}{"workflowId": "wfl-missing"}, wantErr: "wfl-missing was not found", lookups: 1},
 		{name: "no resource named", enabled: true, wantErr: "no workspace selected"},
 		{name: "resource forbidden", enabled: true, args: map[string]interface{}{"serviceId": "srv-forbidden"}, wantErr: "could not look up srv-forbidden", lookups: 1},
-		{name: "workflow after a service in logs resources", enabled: true, args: map[string]interface{}{"resource": []interface{}{"srv-a", "wfl-a"}}, wantErr: "no workspace selected"},
+		{name: "unknown resource prefix after service in logs resources", enabled: true, args: map[string]interface{}{"resource": []interface{}{"srv-a", "xyz-a"}}, wantErr: "no workspace selected"},
 		{name: "logs resources in two workspaces", enabled: true, args: map[string]interface{}{"resource": []interface{}{"srv-a", "dpg-b"}}, wantErr: "srv-a is in tea-a, but dpg-b is in tea-b", lookups: 2},
+		{name: "workflow and service in two workspaces", enabled: true, args: map[string]interface{}{"resource": []interface{}{"srv-a", "wfl-b"}}, wantErr: "srv-a is in tea-a, but wfl-b is in tea-b", lookups: 2},
 		{name: "datastore ID as serviceId", enabled: true, args: map[string]interface{}{"serviceId": "dpg-b"}, wantErr: "no workspace selected"},
+		{name: "workflow ID as serviceId", enabled: true, args: map[string]interface{}{"serviceId": "wfl-b"}, wantErr: "no workspace selected"},
 		{name: "unknown metrics resource format", enabled: true, args: map[string]interface{}{"resourceId": "xyz-a"}, wantErr: "no workspace selected"},
 		{
 			name:    "too many logs resources",
@@ -1189,6 +1229,7 @@ func TestScopeToolsRefusesAmbiguousResourceWorkspace(t *testing.T) {
 			ownerClient := &fakeOwnerClient{
 				services:  map[string]*client.Service{"srv-a": {OwnerId: "tea-a"}},
 				postgres:  map[string]*client.PostgresDetail{"dpg-b": {Owner: client.Owner{Id: "tea-b"}}},
+				workflows: map[string]*workflowclient.Workflow{"wfl-a": {Id: "wfl-a", OwnerId: "tea-a"}, "wfl-b": {Id: "wfl-b", OwnerId: "tea-b"}},
 				forbidden: map[string]bool{"srv-forbidden": true},
 			}
 			ctx := contextWithHTTPSession(t, session.NewInMemoryStore(), "fresh-session")
@@ -1249,6 +1290,48 @@ func TestScopeToolsRefusesMissingResourceBeforeSoleWorkspace(t *testing.T) {
 
 	require.True(t, result.IsError)
 	assert.Contains(t, result.Content[0].(mcp.TextContent).Text, "srv-missing was not found")
+}
+
+func TestScopeToolsValidatesExplicitWorkspaceAgainstWorkflowOwner(t *testing.T) {
+	ownerClient := &fakeOwnerClient{
+		workflows: map[string]*workflowclient.Workflow{
+			"wfl-a": {Id: "wfl-a", OwnerId: "tea-a"},
+		},
+	}
+	ctx := contextWithHTTPSession(t, session.NewInMemoryStore(), "fresh-session")
+
+	result, handledWorkspace := callResourceWorkspaceTool(t, ownerClient, false, true, ctx,
+		map[string]interface{}{"workspaceId": "tea-a", "workflowId": "wfl-a"})
+	require.False(t, result.IsError)
+	assert.Equal(t, "tea-a", handledWorkspace)
+	assert.Equal(t, 0, ownerClient.totalCalls(), "workflow lookup should avoid redundant RetrieveOwner")
+	assert.Equal(t, 1, ownerClient.totalResourceCalls())
+
+	result, _ = callResourceWorkspaceTool(t, ownerClient, false, true, ctx,
+		map[string]interface{}{"workspaceId": "tea-b", "workflowId": "wfl-a"})
+	require.True(t, result.IsError)
+	assert.Contains(t, result.Content[0].(mcp.TextContent).Text, "tea-b")
+}
+
+func TestResolverUsesWorkflowClientOverride(t *testing.T) {
+	mainClient := &fakeOwnerClient{}
+	workflowClient := &fakeOwnerClient{
+		workflows: map[string]*workflowclient.Workflow{
+			"wfl-a": {Id: "wfl-a", OwnerId: "tea-a"},
+		},
+	}
+	resolver := workspace.NewResolver(mainClient)
+	resolver.WorkflowClient = workflowClient
+	resolver.UseResourceWorkspace = true
+
+	ctx := contextWithHTTPSession(t, session.NewInMemoryStore(), "fresh-session")
+	resolvedCtx, err := resolver.Resolve(ctx, toolRequest(map[string]interface{}{"workflowId": "wfl-a"}), true)
+	require.NoError(t, err)
+	ws, err := session.FromContext(resolvedCtx).GetWorkspace(resolvedCtx)
+	require.NoError(t, err)
+	assert.Equal(t, "tea-a", ws)
+	assert.Equal(t, 0, mainClient.totalResourceCalls())
+	assert.Equal(t, 1, workflowClient.totalResourceCalls())
 }
 
 // A session store failure is not "no workspace selected": the resolver fails

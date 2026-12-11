@@ -174,7 +174,12 @@ func newOAuthWorkflowsAPI(t *testing.T, tc oauthCase, apiCalls, workflowCalls *a
 			}
 			_, _ = w.Write([]byte(`[{"workflow":{"id":"wfl-oauth-test","ownerId":"tea-a"},"cursor":"next"}]`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/workflows/wfl-oauth-test":
-			_, _ = w.Write([]byte(`{"id":"wfl-oauth-test","ownerId":"tea-a"}`))
+			w.WriteHeader(tc.apiStatus)
+			if tc.apiStatus == 200 {
+				_, _ = w.Write([]byte(`{"id":"wfl-oauth-test","ownerId":"tea-a"}`))
+			} else {
+				_, _ = w.Write([]byte(`{"message":"rejected"}`))
+			}
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/workflows":
 			workflowCalls.Add(1)
 			var body map[string]any

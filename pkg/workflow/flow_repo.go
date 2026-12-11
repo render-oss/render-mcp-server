@@ -16,11 +16,15 @@ import (
 // errors, and no inputs. Results stay raw JSON for get_flow_run_results.
 type FlowRun struct {
 	workflowclient.FlowRun
+	WorkflowID            *string                             `json:"workflowId,omitempty"`
+	WorkflowVersionID     *string                             `json:"workflowVersionId,omitempty"`
 	Attempts              []FlowAttempt                       `json:"attempts"`
 	Error                 *string                             `json:"error,omitempty"`
 	ErrorTruncated        bool                                `json:"errorTruncated,omitempty"`
 	ErrorDetails          *workflowclient.FlowRunErrorDetails `json:"errorDetails,omitempty"`
 	ErrorDetailsTruncated bool                                `json:"errorDetailsTruncated,omitempty"`
+	Results               json.RawMessage                     `json:"results,omitempty"`
+	ResultsTruncated      bool                                `json:"resultsTruncated,omitempty"`
 }
 type FlowAttempt struct {
 	workflowclient.FlowRunAttempt
@@ -79,9 +83,12 @@ func (r *Repo) getFlowRun(ctx context.Context, id string) (*flowRunDetails, erro
 	if v.Id != id || v.FlowId == "" {
 		return nil, errors.New("Workflows API returned invalid flow run identity")
 	}
-	if _, err = r.GetFlow(ctx, v.FlowId); err != nil {
+	flow, err := r.GetFlow(ctx, v.FlowId)
+	if err != nil {
 		return nil, err
 	}
+	v.WorkflowID = flow.WorkflowId
+	v.WorkflowVersionID = flow.WorkflowVersionId
 	return &v, nil
 }
 
@@ -224,23 +231,55 @@ func (r *Repo) ListFlowRunSteps(ctx context.Context, flowRunID string, p *client
 
 var flowIDPattern = regexp.MustCompile(`^flw-[a-z0-9]+$`)
 
-// StartFlowRun checks the exact flow's workspace before posting its ID, so the
-// write cannot resolve a slug to a different workspace or workflow version.
+func (r *Repo) resolveFlow(ctx context.Context, ref string) (*workflowclient.Flow, error) {
+	if flowIDPattern.MatchString(ref) {
+		return r.GetFlow(ctx, ref)
+	}
+	wfSlug, flowName, version, ok := parseWorkflowResourceSlug(ref)
+	if !ok {
+		return nil, errors.New("flow must be a flow ID (flw-...) from list_flows or a flow slug (workflow-slug/flow-name or workflow-slug/flow-name:version)")
+	}
+	// A matching single slug returns at most 1 row (the workflow's default
+	// version for unversioned slugs, or the unique version_name for :version).
+	// Requesting 2 rows lets us detect unfiltered WOR-2261 fallbacks immediately.
+	flows, _, err := r.ListFlows(ctx, &client.ListFlowsParams{FlowSlug: &[]string{ref}, Limit: new(2)})
+	if err != nil {
+		return nil, err
+	}
+	if len(flows) != 1 {
+		return nil, fmt.Errorf("flow %q was not found in the selected workspace; use list_flows to find available flows", ref)
+	}
+	flow := flows[0]
+	if flow.Id == "" || flow.WorkflowId == nil || *flow.WorkflowId == "" {
+		return nil, errors.New("Workflows API returned invalid flow identity")
+	}
+	matched, err := r.matchesSlugRef(ctx, *flow.WorkflowId, flow.WorkflowVersionId, flow.Name, wfSlug, flowName, version)
+	if err != nil {
+		return nil, err
+	}
+	if !matched {
+		return nil, fmt.Errorf("flow %q was not found in the selected workspace; use list_flows to find available flows", ref)
+	}
+	return &flow, nil
+}
+
+// StartFlowRun resolves the flow ID or workspace-scoped flow slug and verifies
+// workspace ownership before posting the exact flow ID, so the write cannot
+// target a flow in another workspace.
 func (r *Repo) StartFlowRun(ctx context.Context, body client.StartFlowRunJSONRequestBody) (*workflowclient.FlowRun, error) {
 	if err := checkWriteRequest(ctx, body); err != nil {
 		return nil, err
 	}
-	if !flowIDPattern.MatchString(body.Flow) {
-		return nil, errors.New("flow must be a flow ID (flw-...) from list_flows; choose the desired workflow version before starting a run")
-	}
-	if _, err := r.GetFlow(ctx, body.Flow); err != nil {
+	flow, err := r.resolveFlow(ctx, body.Flow)
+	if err != nil {
 		return nil, err
 	}
+	body.Flow = flow.Id
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	resp, err := r.client.StartFlowRunWithResponse(ctx, body)
-	if err = checkWriteResponse(resp, err, true); err != nil {
+	if err = checkWriteResponse(resp, err, http.StatusAccepted, http.StatusCreated); err != nil {
 		return nil, startOutcomeError(err)
 	}
 	run, err := json200(resp.JSON202, resp.Body)
@@ -266,12 +305,15 @@ func (r *Repo) CancelFlowRun(ctx context.Context, id string) (*FlowRunCancellati
 		return nil, errors.New("Workflows cancel request failed; outcome unknown. Use get_flow_run to check the status")
 	}
 	if resp.StatusCode() != http.StatusNoContent {
-		return nil, fmt.Errorf("Workflows API returned HTTP %d", resp.StatusCode())
+		return nil, statusErrorFromResponse(resp)
 	}
 	return &FlowRunCancellation{FlowRunID: id, Requested: true,
 		NextStep: "Use get_flow_run to confirm the status becomes canceled. Cancellation is not instant."}, nil
 }
 
 func startOutcomeError(err error) error {
+	if isDeterministicClientError(err) {
+		return err
+	}
 	return fmt.Errorf("%w; the flow run may already have started. Retry with the same idempotencyKey to get that run instead of a second one, or use list_flow_runs to reconcile", err)
 }

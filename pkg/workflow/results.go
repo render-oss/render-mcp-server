@@ -12,6 +12,7 @@ import (
 )
 
 const maxResultPageBytes = 32 << 10
+const maxInlineResultBytes = 4 << 10
 const maxErrorBytes = 4 << 10
 
 type resultPage struct {
@@ -161,12 +162,31 @@ func boundFlowErrorDetails(details *workflowclient.FlowRunErrorDetails) (*workfl
 	return &bounded, truncated
 }
 
+// inlineResults returns compacted raw JSON for terminal runs whose results fit
+// within maxInlineResultBytes, preserving large integers and explicit null/empty
+// values. Larger terminal outputs are omitted with truncated=true so callers
+// fetch them via get_workflow_run_results / get_flow_run_results.
+func inlineResults(raw json.RawMessage, isTerminal bool) (json.RawMessage, bool) {
+	if !isTerminal || len(bytes.TrimSpace(raw)) == 0 {
+		return nil, false
+	}
+	var compact bytes.Buffer
+	if !utf8.Valid(raw) || json.Compact(&compact, raw) != nil {
+		return nil, false
+	}
+	if compact.Len() > maxInlineResultBytes {
+		return nil, true
+	}
+	return json.RawMessage(compact.Bytes()), false
+}
+
 func runMetadata(run *runDetails) Run {
 	out := run.Run
 	out.Error, out.ErrorTruncated = boundError(out.Error)
 	for i := range out.Attempts {
 		out.Attempts[i].Error, out.Attempts[i].ErrorTruncated = boundError(out.Attempts[i].Error)
 	}
+	out.Results, out.ResultsTruncated = inlineResults(run.Results, terminal(run.Status))
 	return out
 }
 func flowRunMetadata(run *flowRunDetails) FlowRun {
@@ -176,5 +196,6 @@ func flowRunMetadata(run *flowRunDetails) FlowRun {
 	for i := range out.Attempts {
 		out.Attempts[i].Error, out.Attempts[i].ErrorTruncated = boundError(out.Attempts[i].Error)
 	}
+	out.Results, out.ResultsTruncated = inlineResults(run.Results, flowTerminal(run.Status))
 	return out
 }

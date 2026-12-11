@@ -20,6 +20,28 @@ type FakeWorkflowRepoClient struct {
 		result1 *client.CancelFlowRunResponse
 		result2 error
 	}
+	CancelTaskRunWithResponseStub        func(context.Context, string, ...client.RequestEditorFn) (*client.CancelTaskRunResponse, error)
+	cancelTaskRunWithResponseMutex       sync.RWMutex
+	cancelTaskRunWithResponseArgsForCall []FakeWorkflowRepoClientCancelTaskRunWithResponseArgs
+	cancelTaskRunWithResponseReturns     struct {
+		result1 *client.CancelTaskRunResponse
+		result2 error
+	}
+	cancelTaskRunWithResponseReturnsOnCall map[int]struct {
+		result1 *client.CancelTaskRunResponse
+		result2 error
+	}
+	CreateTaskWithResponseStub        func(context.Context, client.CreateTaskJSONRequestBody, ...client.RequestEditorFn) (*client.CreateTaskResponse, error)
+	createTaskWithResponseMutex       sync.RWMutex
+	createTaskWithResponseArgsForCall []FakeWorkflowRepoClientCreateTaskWithResponseArgs
+	createTaskWithResponseReturns     struct {
+		result1 *client.CreateTaskResponse
+		result2 error
+	}
+	createTaskWithResponseReturnsOnCall map[int]struct {
+		result1 *client.CreateTaskResponse
+		result2 error
+	}
 	CreateWorkflowVersionWithResponseStub        func(context.Context, client.CreateWorkflowVersionJSONRequestBody, ...client.RequestEditorFn) (*client.CreateWorkflowVersionResponse, error)
 	createWorkflowVersionWithResponseMutex       sync.RWMutex
 	createWorkflowVersionWithResponseArgsForCall []FakeWorkflowRepoClientCreateWorkflowVersionWithResponseArgs
@@ -207,6 +229,17 @@ type FakeWorkflowRepoClient struct {
 		result1 *client.StartFlowRunResponse
 		result2 error
 	}
+	UpdateWorkflowWithResponseStub        func(context.Context, string, client.UpdateWorkflowJSONRequestBody, ...client.RequestEditorFn) (*client.UpdateWorkflowResponse, error)
+	updateWorkflowWithResponseMutex       sync.RWMutex
+	updateWorkflowWithResponseArgsForCall []FakeWorkflowRepoClientUpdateWorkflowWithResponseArgs
+	updateWorkflowWithResponseReturns     struct {
+		result1 *client.UpdateWorkflowResponse
+		result2 error
+	}
+	updateWorkflowWithResponseReturnsOnCall map[int]struct {
+		result1 *client.UpdateWorkflowResponse
+		result2 error
+	}
 	invocations      map[string][][]interface{}
 	callOrder        []string
 	invocationsMutex sync.RWMutex
@@ -216,6 +249,20 @@ type FakeWorkflowRepoClient struct {
 type FakeWorkflowRepoClientCancelFlowRunWithResponseArgs struct {
 	Arg1 context.Context
 	Arg2 string
+	Arg3 []client.RequestEditorFn
+}
+
+// FakeWorkflowRepoClientCancelTaskRunWithResponseArgs holds the arguments of one call to CancelTaskRunWithResponse.
+type FakeWorkflowRepoClientCancelTaskRunWithResponseArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 []client.RequestEditorFn
+}
+
+// FakeWorkflowRepoClientCreateTaskWithResponseArgs holds the arguments of one call to CreateTaskWithResponse.
+type FakeWorkflowRepoClientCreateTaskWithResponseArgs struct {
+	Arg1 context.Context
+	Arg2 client.CreateTaskJSONRequestBody
 	Arg3 []client.RequestEditorFn
 }
 
@@ -341,6 +388,14 @@ type FakeWorkflowRepoClientStartFlowRunWithResponseArgs struct {
 	Arg3 []client.RequestEditorFn
 }
 
+// FakeWorkflowRepoClientUpdateWorkflowWithResponseArgs holds the arguments of one call to UpdateWorkflowWithResponse.
+type FakeWorkflowRepoClientUpdateWorkflowWithResponseArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 client.UpdateWorkflowJSONRequestBody
+	Arg4 []client.RequestEditorFn
+}
+
 func (fake *FakeWorkflowRepoClient) CancelFlowRunWithResponse(arg1 context.Context, arg2 string, arg3 ...client.RequestEditorFn) (*client.CancelFlowRunResponse, error) {
 	var arg3Copy []client.RequestEditorFn
 	if arg3 != nil {
@@ -412,6 +467,156 @@ func (fake *FakeWorkflowRepoClient) CancelFlowRunWithResponseReturnsOnCall(i int
 	}
 	fake.cancelFlowRunWithResponseReturnsOnCall[i] = struct {
 		result1 *client.CancelFlowRunResponse
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeWorkflowRepoClient) CancelTaskRunWithResponse(arg1 context.Context, arg2 string, arg3 ...client.RequestEditorFn) (*client.CancelTaskRunResponse, error) {
+	var arg3Copy []client.RequestEditorFn
+	if arg3 != nil {
+		arg3Copy = make([]client.RequestEditorFn, len(arg3))
+		copy(arg3Copy, arg3)
+	}
+	fake.cancelTaskRunWithResponseMutex.Lock()
+	ret, specificReturn := fake.cancelTaskRunWithResponseReturnsOnCall[len(fake.cancelTaskRunWithResponseArgsForCall)]
+	fake.cancelTaskRunWithResponseArgsForCall = append(fake.cancelTaskRunWithResponseArgsForCall, FakeWorkflowRepoClientCancelTaskRunWithResponseArgs{arg1, arg2, arg3Copy})
+	stub := fake.CancelTaskRunWithResponseStub
+	fakeReturns := fake.cancelTaskRunWithResponseReturns
+	fake.recordInvocation("CancelTaskRunWithResponse", []interface{}{arg1, arg2, arg3Copy})
+	fake.cancelTaskRunWithResponseMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3...)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeWorkflowRepoClient) CancelTaskRunWithResponseCallCount() int {
+	fake.cancelTaskRunWithResponseMutex.RLock()
+	defer fake.cancelTaskRunWithResponseMutex.RUnlock()
+	return len(fake.cancelTaskRunWithResponseArgsForCall)
+}
+
+func (fake *FakeWorkflowRepoClient) CancelTaskRunWithResponseCalls(stub func(context.Context, string, ...client.RequestEditorFn) (*client.CancelTaskRunResponse, error)) {
+	fake.cancelTaskRunWithResponseMutex.Lock()
+	defer fake.cancelTaskRunWithResponseMutex.Unlock()
+	fake.CancelTaskRunWithResponseStub = stub
+}
+
+func (fake *FakeWorkflowRepoClient) CancelTaskRunWithResponseArgsForCall(i int) (context.Context, string, []client.RequestEditorFn) {
+	fake.cancelTaskRunWithResponseMutex.RLock()
+	defer fake.cancelTaskRunWithResponseMutex.RUnlock()
+	argsForCall := fake.cancelTaskRunWithResponseArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeWorkflowRepoClient) CancelTaskRunWithResponseArgs() []FakeWorkflowRepoClientCancelTaskRunWithResponseArgs {
+	fake.cancelTaskRunWithResponseMutex.RLock()
+	defer fake.cancelTaskRunWithResponseMutex.RUnlock()
+	args := make([]FakeWorkflowRepoClientCancelTaskRunWithResponseArgs, len(fake.cancelTaskRunWithResponseArgsForCall))
+	copy(args, fake.cancelTaskRunWithResponseArgsForCall)
+	return args
+}
+
+func (fake *FakeWorkflowRepoClient) CancelTaskRunWithResponseReturns(result1 *client.CancelTaskRunResponse, result2 error) {
+	fake.cancelTaskRunWithResponseMutex.Lock()
+	defer fake.cancelTaskRunWithResponseMutex.Unlock()
+	fake.CancelTaskRunWithResponseStub = nil
+	fake.cancelTaskRunWithResponseReturns = struct {
+		result1 *client.CancelTaskRunResponse
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeWorkflowRepoClient) CancelTaskRunWithResponseReturnsOnCall(i int, result1 *client.CancelTaskRunResponse, result2 error) {
+	fake.cancelTaskRunWithResponseMutex.Lock()
+	defer fake.cancelTaskRunWithResponseMutex.Unlock()
+	fake.CancelTaskRunWithResponseStub = nil
+	if fake.cancelTaskRunWithResponseReturnsOnCall == nil {
+		fake.cancelTaskRunWithResponseReturnsOnCall = make(map[int]struct {
+			result1 *client.CancelTaskRunResponse
+			result2 error
+		})
+	}
+	fake.cancelTaskRunWithResponseReturnsOnCall[i] = struct {
+		result1 *client.CancelTaskRunResponse
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeWorkflowRepoClient) CreateTaskWithResponse(arg1 context.Context, arg2 client.CreateTaskJSONRequestBody, arg3 ...client.RequestEditorFn) (*client.CreateTaskResponse, error) {
+	var arg3Copy []client.RequestEditorFn
+	if arg3 != nil {
+		arg3Copy = make([]client.RequestEditorFn, len(arg3))
+		copy(arg3Copy, arg3)
+	}
+	fake.createTaskWithResponseMutex.Lock()
+	ret, specificReturn := fake.createTaskWithResponseReturnsOnCall[len(fake.createTaskWithResponseArgsForCall)]
+	fake.createTaskWithResponseArgsForCall = append(fake.createTaskWithResponseArgsForCall, FakeWorkflowRepoClientCreateTaskWithResponseArgs{arg1, arg2, arg3Copy})
+	stub := fake.CreateTaskWithResponseStub
+	fakeReturns := fake.createTaskWithResponseReturns
+	fake.recordInvocation("CreateTaskWithResponse", []interface{}{arg1, arg2, arg3Copy})
+	fake.createTaskWithResponseMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3...)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeWorkflowRepoClient) CreateTaskWithResponseCallCount() int {
+	fake.createTaskWithResponseMutex.RLock()
+	defer fake.createTaskWithResponseMutex.RUnlock()
+	return len(fake.createTaskWithResponseArgsForCall)
+}
+
+func (fake *FakeWorkflowRepoClient) CreateTaskWithResponseCalls(stub func(context.Context, client.CreateTaskJSONRequestBody, ...client.RequestEditorFn) (*client.CreateTaskResponse, error)) {
+	fake.createTaskWithResponseMutex.Lock()
+	defer fake.createTaskWithResponseMutex.Unlock()
+	fake.CreateTaskWithResponseStub = stub
+}
+
+func (fake *FakeWorkflowRepoClient) CreateTaskWithResponseArgsForCall(i int) (context.Context, client.CreateTaskJSONRequestBody, []client.RequestEditorFn) {
+	fake.createTaskWithResponseMutex.RLock()
+	defer fake.createTaskWithResponseMutex.RUnlock()
+	argsForCall := fake.createTaskWithResponseArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeWorkflowRepoClient) CreateTaskWithResponseArgs() []FakeWorkflowRepoClientCreateTaskWithResponseArgs {
+	fake.createTaskWithResponseMutex.RLock()
+	defer fake.createTaskWithResponseMutex.RUnlock()
+	args := make([]FakeWorkflowRepoClientCreateTaskWithResponseArgs, len(fake.createTaskWithResponseArgsForCall))
+	copy(args, fake.createTaskWithResponseArgsForCall)
+	return args
+}
+
+func (fake *FakeWorkflowRepoClient) CreateTaskWithResponseReturns(result1 *client.CreateTaskResponse, result2 error) {
+	fake.createTaskWithResponseMutex.Lock()
+	defer fake.createTaskWithResponseMutex.Unlock()
+	fake.CreateTaskWithResponseStub = nil
+	fake.createTaskWithResponseReturns = struct {
+		result1 *client.CreateTaskResponse
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeWorkflowRepoClient) CreateTaskWithResponseReturnsOnCall(i int, result1 *client.CreateTaskResponse, result2 error) {
+	fake.createTaskWithResponseMutex.Lock()
+	defer fake.createTaskWithResponseMutex.Unlock()
+	fake.CreateTaskWithResponseStub = nil
+	if fake.createTaskWithResponseReturnsOnCall == nil {
+		fake.createTaskWithResponseReturnsOnCall = make(map[int]struct {
+			result1 *client.CreateTaskResponse
+			result2 error
+		})
+	}
+	fake.createTaskWithResponseReturnsOnCall[i] = struct {
+		result1 *client.CreateTaskResponse
 		result2 error
 	}{result1, result2}
 }
@@ -1687,6 +1892,81 @@ func (fake *FakeWorkflowRepoClient) StartFlowRunWithResponseReturnsOnCall(i int,
 	}
 	fake.startFlowRunWithResponseReturnsOnCall[i] = struct {
 		result1 *client.StartFlowRunResponse
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeWorkflowRepoClient) UpdateWorkflowWithResponse(arg1 context.Context, arg2 string, arg3 client.UpdateWorkflowJSONRequestBody, arg4 ...client.RequestEditorFn) (*client.UpdateWorkflowResponse, error) {
+	var arg4Copy []client.RequestEditorFn
+	if arg4 != nil {
+		arg4Copy = make([]client.RequestEditorFn, len(arg4))
+		copy(arg4Copy, arg4)
+	}
+	fake.updateWorkflowWithResponseMutex.Lock()
+	ret, specificReturn := fake.updateWorkflowWithResponseReturnsOnCall[len(fake.updateWorkflowWithResponseArgsForCall)]
+	fake.updateWorkflowWithResponseArgsForCall = append(fake.updateWorkflowWithResponseArgsForCall, FakeWorkflowRepoClientUpdateWorkflowWithResponseArgs{arg1, arg2, arg3, arg4Copy})
+	stub := fake.UpdateWorkflowWithResponseStub
+	fakeReturns := fake.updateWorkflowWithResponseReturns
+	fake.recordInvocation("UpdateWorkflowWithResponse", []interface{}{arg1, arg2, arg3, arg4Copy})
+	fake.updateWorkflowWithResponseMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3, arg4...)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeWorkflowRepoClient) UpdateWorkflowWithResponseCallCount() int {
+	fake.updateWorkflowWithResponseMutex.RLock()
+	defer fake.updateWorkflowWithResponseMutex.RUnlock()
+	return len(fake.updateWorkflowWithResponseArgsForCall)
+}
+
+func (fake *FakeWorkflowRepoClient) UpdateWorkflowWithResponseCalls(stub func(context.Context, string, client.UpdateWorkflowJSONRequestBody, ...client.RequestEditorFn) (*client.UpdateWorkflowResponse, error)) {
+	fake.updateWorkflowWithResponseMutex.Lock()
+	defer fake.updateWorkflowWithResponseMutex.Unlock()
+	fake.UpdateWorkflowWithResponseStub = stub
+}
+
+func (fake *FakeWorkflowRepoClient) UpdateWorkflowWithResponseArgsForCall(i int) (context.Context, string, client.UpdateWorkflowJSONRequestBody, []client.RequestEditorFn) {
+	fake.updateWorkflowWithResponseMutex.RLock()
+	defer fake.updateWorkflowWithResponseMutex.RUnlock()
+	argsForCall := fake.updateWorkflowWithResponseArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeWorkflowRepoClient) UpdateWorkflowWithResponseArgs() []FakeWorkflowRepoClientUpdateWorkflowWithResponseArgs {
+	fake.updateWorkflowWithResponseMutex.RLock()
+	defer fake.updateWorkflowWithResponseMutex.RUnlock()
+	args := make([]FakeWorkflowRepoClientUpdateWorkflowWithResponseArgs, len(fake.updateWorkflowWithResponseArgsForCall))
+	copy(args, fake.updateWorkflowWithResponseArgsForCall)
+	return args
+}
+
+func (fake *FakeWorkflowRepoClient) UpdateWorkflowWithResponseReturns(result1 *client.UpdateWorkflowResponse, result2 error) {
+	fake.updateWorkflowWithResponseMutex.Lock()
+	defer fake.updateWorkflowWithResponseMutex.Unlock()
+	fake.UpdateWorkflowWithResponseStub = nil
+	fake.updateWorkflowWithResponseReturns = struct {
+		result1 *client.UpdateWorkflowResponse
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeWorkflowRepoClient) UpdateWorkflowWithResponseReturnsOnCall(i int, result1 *client.UpdateWorkflowResponse, result2 error) {
+	fake.updateWorkflowWithResponseMutex.Lock()
+	defer fake.updateWorkflowWithResponseMutex.Unlock()
+	fake.UpdateWorkflowWithResponseStub = nil
+	if fake.updateWorkflowWithResponseReturnsOnCall == nil {
+		fake.updateWorkflowWithResponseReturnsOnCall = make(map[int]struct {
+			result1 *client.UpdateWorkflowResponse
+			result2 error
+		})
+	}
+	fake.updateWorkflowWithResponseReturnsOnCall[i] = struct {
+		result1 *client.UpdateWorkflowResponse
 		result2 error
 	}{result1, result2}
 }

@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,14 +9,23 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	workflowclient "github.com/render-oss/render-mcp-server/pkg/client/workflows"
+	"github.com/render-oss/render-mcp-server/pkg/config"
 	"github.com/render-oss/render-mcp-server/pkg/session"
 	"github.com/render-oss/render-mcp-server/pkg/validate"
 )
 
-const maxResponseBytes = 16 << 20
+const (
+	maxResponseBytes         = 16 << 20
+	maxErrorBodyBytes        = 4 << 10
+	maxSafeErrorMessageBytes = 512
+)
 
 // Run results are decoded from Body rather than JSON200: TaskRunResult's
 // generated []interface{} would round large integers.
@@ -23,6 +33,7 @@ const maxResponseBytes = 16 << 20
 //go:generate go tool counterfeiter -o ../fakes/fakeworkflowrepoclient_gen.go . workflowRepoClient
 type workflowRepoClient interface {
 	CreateWorkflowWithResponse(context.Context, client.CreateWorkflowJSONRequestBody, ...client.RequestEditorFn) (*client.CreateWorkflowResponse, error)
+	UpdateWorkflowWithResponse(context.Context, string, client.UpdateWorkflowJSONRequestBody, ...client.RequestEditorFn) (*client.UpdateWorkflowResponse, error)
 	CreateWorkflowVersionWithResponse(context.Context, client.CreateWorkflowVersionJSONRequestBody, ...client.RequestEditorFn) (*client.CreateWorkflowVersionResponse, error)
 	ListWorkflowsWithResponse(context.Context, *client.ListWorkflowsParams, ...client.RequestEditorFn) (*client.ListWorkflowsResponse, error)
 	GetWorkflowWithResponse(context.Context, string, ...client.RequestEditorFn) (*client.GetWorkflowResponse, error)
@@ -32,6 +43,8 @@ type workflowRepoClient interface {
 	GetTaskWithResponse(context.Context, string, ...client.RequestEditorFn) (*client.GetTaskResponse, error)
 	ListTaskRunsWithResponse(context.Context, *client.ListTaskRunsParams, ...client.RequestEditorFn) (*client.ListTaskRunsResponse, error)
 	GetTaskRunWithResponse(context.Context, string, ...client.RequestEditorFn) (*client.GetTaskRunResponse, error)
+	CreateTaskWithResponse(context.Context, client.CreateTaskJSONRequestBody, ...client.RequestEditorFn) (*client.CreateTaskResponse, error)
+	CancelTaskRunWithResponse(context.Context, string, ...client.RequestEditorFn) (*client.CancelTaskRunResponse, error)
 	ListFlowsWithResponse(context.Context, *client.ListFlowsParams, ...client.RequestEditorFn) (*client.ListFlowsResponse, error)
 	GetFlowWithResponse(context.Context, string, ...client.RequestEditorFn) (*client.GetFlowResponse, error)
 	ListFlowRunsWithResponse(context.Context, *client.ListFlowRunsParams, ...client.RequestEditorFn) (*client.ListFlowRunsResponse, error)
@@ -50,9 +63,13 @@ func NewRepo(c workflowRepoClient) *Repo { return &Repo{client: c} }
 // Inputs are deliberately not returned by these debugging tools.
 type Run struct {
 	workflowclient.TaskRun
-	Attempts       []Attempt `json:"attempts"`
-	Error          *string   `json:"error,omitempty"`
-	ErrorTruncated bool      `json:"errorTruncated,omitempty"`
+	WorkflowID        *string         `json:"workflowId,omitempty"`
+	WorkflowVersionID *string         `json:"workflowVersionId,omitempty"`
+	Attempts          []Attempt       `json:"attempts"`
+	Error             *string         `json:"error,omitempty"`
+	ErrorTruncated    bool            `json:"errorTruncated,omitempty"`
+	Results           json.RawMessage `json:"results,omitempty"`
+	ResultsTruncated  bool            `json:"resultsTruncated,omitempty"`
 }
 type Attempt struct {
 	workflowclient.TaskAttempt
@@ -82,8 +99,9 @@ type runDetails struct {
 
 var errResponseTooLarge = errors.New("Workflows API response exceeds 16 MiB; narrow list filters or retrieve this run directly through the API")
 
-// limitResponses bounds response bodies before the generated client reads them.
-func limitResponses(c *client.ClientWithResponses) *client.ClientWithResponses {
+// LimitResponses bounds response bodies before the generated client reads them
+// and strips unsafe upstream headers/bodies on non-2xx responses.
+func LimitResponses(c *client.ClientWithResponses) *client.ClientWithResponses {
 	if c == nil {
 		return nil
 	}
@@ -103,13 +121,23 @@ func (d limitedDoer) Do(req *http.Request) (*http.Response, error) {
 	if resp == nil || resp.Body == nil {
 		return resp, err
 	}
-	// Error bodies are never used, and a body or header that fails to parse
-	// would hide the status, so the generated parser only sees the status.
+	// Strip upstream headers on non-2xx responses so malformed headers (e.g.,
+	// invalid RateLimit-Limit) or error schemas never hide the HTTP status.
+	// Only preserve a sanitized JSON {"message":...} for safe 4xx statuses.
 	if resp.StatusCode >= http.StatusMultipleChoices {
-		_, _ = io.CopyN(io.Discard, resp.Body, 4<<10)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		resp.Body.Close()
-		resp.Body = http.NoBody
 		resp.Header = http.Header{}
+		if msg := extractSafeErrorMessage(resp.StatusCode, raw); msg != "" {
+			sanitized, marshalErr := json.Marshal(struct {
+				Message string `json:"message"`
+			}{Message: msg})
+			if marshalErr == nil {
+				resp.Body = io.NopCloser(bytes.NewReader(sanitized))
+				return resp, err
+			}
+		}
+		resp.Body = http.NoBody
 		return resp, err
 	}
 	resp.Body = &limitedBody{ReadCloser: resp.Body, remaining: maxResponseBytes}
@@ -133,10 +161,94 @@ func (b *limitedBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-type apiResponse interface{ StatusCode() int }
+type apiResponse interface {
+	StatusCode() int
+	GetBody() []byte
+}
 
-// checkResponse never includes or logs upstream error bodies: they may contain
-// task inputs.
+type apiStatusError struct {
+	status  int
+	message string
+}
+
+func (e *apiStatusError) Error() string {
+	switch e.status {
+	case http.StatusUnauthorized:
+		return "Workflows API returned HTTP 401 (unauthorized): check that your Render API key or OAuth token is valid"
+	case http.StatusForbidden:
+		return "Workflows API returned HTTP 403 (forbidden): your credential does not have permission for this workflow or workspace"
+	case http.StatusTooManyRequests:
+		return "Workflows API returned HTTP 429 (rate limited): wait briefly before retrying"
+	}
+	if e.message != "" {
+		return fmt.Sprintf("Workflows API returned HTTP %d: %s", e.status, e.message)
+	}
+	return fmt.Sprintf("Workflows API returned HTTP %d", e.status)
+}
+
+func isDeterministicClientError(err error) bool {
+	var statusErr *apiStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	return statusErr.status >= http.StatusBadRequest &&
+		statusErr.status < http.StatusInternalServerError &&
+		statusErr.status != http.StatusRequestTimeout
+}
+
+func isSafeDetailStatus(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
+}
+
+// extractSafeErrorMessage extracts a bounded validation message from a JSON
+// {"message": "..."} body for safe 4xx statuses only. Raw non-JSON bodies and
+// 401/403/429/5xx bodies are never surfaced.
+func extractSafeErrorMessage(status int, body []byte) string {
+	if !isSafeDetailStatus(status) || len(body) == 0 || !utf8.Valid(body) {
+		return ""
+	}
+	var payload struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return ""
+	}
+	var cleaned strings.Builder
+	for _, r := range strings.TrimSpace(payload.Message) {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			cleaned.WriteByte(' ')
+		case unicode.IsControl(r):
+			continue
+		default:
+			cleaned.WriteRune(r)
+		}
+	}
+	msg := strings.TrimSpace(cleaned.String())
+	if len(msg) <= maxSafeErrorMessageBytes {
+		return msg
+	}
+	end := maxSafeErrorMessageBytes
+	for end > 0 && !utf8.RuneStart(msg[end]) {
+		end--
+	}
+	return strings.TrimSpace(msg[:end])
+}
+
+func statusErrorFromResponse(resp apiResponse) error {
+	status := resp.StatusCode()
+	return &apiStatusError{
+		status:  status,
+		message: extractSafeErrorMessage(status, resp.GetBody()),
+	}
+}
+
+// checkResponse surfaces bounded JSON validation messages on safe 4xx responses
+// while never leaking raw bodies, auth/rate-limit bodies, or 5xx responses.
 func checkResponse(resp apiResponse, err error) error {
 	if err != nil {
 		switch {
@@ -152,7 +264,7 @@ func checkResponse(resp apiResponse, err error) error {
 		return errors.New("Workflows API request failed")
 	}
 	if resp.StatusCode() != http.StatusOK {
-		return fmt.Errorf("Workflows API returned HTTP %d", resp.StatusCode())
+		return statusErrorFromResponse(resp)
 	}
 	return nil
 }
@@ -189,7 +301,7 @@ func workspaceOwner(ctx context.Context) (*[]string, error) {
 		return nil, err
 	}
 	if id == "" {
-		return nil, errors.New("select a workspace or supply workspaceId")
+		return nil, config.ErrNoWorkspace
 	}
 	return &[]string{id}, nil
 }
@@ -248,6 +360,87 @@ func (r *Repo) GetTask(ctx context.Context, id string) (*workflowclient.Task, er
 	}
 	return &v, nil
 }
+
+var taskIDPattern = regexp.MustCompile(`^tsk-[a-z0-9]+$`)
+
+// parseWorkflowResourceSlug parses workflow-slug/name or
+// workflow-slug/name:version without whitespace or extra slashes.
+func parseWorkflowResourceSlug(ref string) (wfSlug, name, version string, ok bool) {
+	if strings.ContainsAny(ref, " \t\r\n") {
+		return "", "", "", false
+	}
+	wfSlug, rest, ok := strings.Cut(ref, "/")
+	if !ok || wfSlug == "" || rest == "" || strings.Contains(rest, "/") {
+		return "", "", "", false
+	}
+	if strings.HasPrefix(wfSlug, "flw-") || strings.HasPrefix(wfSlug, "tsk-") {
+		return "", "", "", false
+	}
+	name, version, hasVersion := strings.Cut(rest, ":")
+	if name == "" || (hasVersion && (version == "" || strings.Contains(version, ":"))) {
+		return "", "", "", false
+	}
+	return wfSlug, name, version, true
+}
+
+// matchesSlugRef verifies workspace ownership and confirms that a list result
+// actually matches the requested workflow slug, resource name, and optional
+// :version. This guards against WOR-2261, where an unmatched slug filter causes
+// the list endpoint to return unfiltered workspace items instead of an empty
+// list.
+func (r *Repo) matchesSlugRef(ctx context.Context, workflowID string, versionID *string, actualName, wantWfSlug, wantName, wantVersion string) (bool, error) {
+	wf, err := r.GetWorkflow(ctx, workflowID)
+	if err != nil {
+		return false, err
+	}
+	if actualName != wantName || wf.Slug == nil || *wf.Slug != wantWfSlug {
+		return false, nil
+	}
+	if versionID == nil || *versionID == "" {
+		return false, nil
+	}
+	ver, err := r.GetVersion(ctx, *versionID)
+	if err != nil {
+		return false, err
+	}
+	if wantVersion == "" {
+		return ver.Status == workflowclient.Ready, nil
+	}
+	return ver.Name == wantVersion || ver.Id == wantVersion, nil
+}
+
+func (r *Repo) resolveTask(ctx context.Context, ref string) (*workflowclient.Task, error) {
+	if taskIDPattern.MatchString(ref) {
+		return r.GetTask(ctx, ref)
+	}
+	wfSlug, taskName, version, ok := parseWorkflowResourceSlug(ref)
+	if !ok {
+		return nil, errors.New("task must be a task ID (tsk-...) from list_workflow_tasks or a task slug (workflow-slug/task-name or workflow-slug/task-name:version)")
+	}
+	// A matching single slug returns at most 1 row (the workflow's default
+	// version for unversioned slugs, or the unique version_name for :version).
+	// Requesting 2 rows lets us detect unfiltered WOR-2261 fallbacks immediately.
+	tasks, _, err := r.ListTasks(ctx, &client.ListTasksParams{TaskSlug: &[]string{ref}, Limit: new(2)})
+	if err != nil {
+		return nil, err
+	}
+	if len(tasks) != 1 {
+		return nil, fmt.Errorf("task %q was not found in the selected workspace; use list_workflow_tasks to find available tasks", ref)
+	}
+	task := tasks[0]
+	if task.Id == "" || task.WorkflowId == nil || *task.WorkflowId == "" {
+		return nil, errors.New("Workflows API returned invalid task identity")
+	}
+	matched, err := r.matchesSlugRef(ctx, *task.WorkflowId, task.WorkflowVersionId, task.Name, wfSlug, taskName, version)
+	if err != nil {
+		return nil, err
+	}
+	if !matched {
+		return nil, fmt.Errorf("task %q was not found in the selected workspace; use list_workflow_tasks to find available tasks", ref)
+	}
+	return &task, nil
+}
+
 func (r *Repo) getRun(ctx context.Context, id string) (*runDetails, error) {
 	resp, err := r.client.GetTaskRunWithResponse(ctx, id)
 	if err = checkResponse(resp, err); err != nil {
@@ -260,10 +453,60 @@ func (r *Repo) getRun(ctx context.Context, id string) (*runDetails, error) {
 	if v.Id != id || v.TaskId == "" {
 		return nil, errors.New("Workflows API returned invalid run identity")
 	}
-	if _, err = r.GetTask(ctx, v.TaskId); err != nil {
+	task, err := r.GetTask(ctx, v.TaskId)
+	if err != nil {
 		return nil, err
 	}
+	v.WorkflowID = task.WorkflowId
+	v.WorkflowVersionID = task.WorkflowVersionId
 	return &v, nil
+}
+
+// getTaskRunSummary mirrors getFlowRunSummary: it falls back to scanning the
+// workspace's task runs only when the run's detail response exceeds 16 MiB.
+func (r *Repo) getTaskRunSummary(ctx context.Context, id string) (*workflowclient.TaskRun, error) {
+	run, err := r.getRun(ctx, id)
+	if err == nil {
+		return &run.Run.TaskRun, nil
+	}
+	if !errors.Is(err, errResponseTooLarge) {
+		return nil, err
+	}
+	return r.scanTaskRuns(ctx, id)
+}
+
+func (r *Repo) scanTaskRuns(ctx context.Context, id string) (*workflowclient.TaskRun, error) {
+	p := &client.ListTaskRunsParams{Limit: new(100)}
+	seen := map[string]bool{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		runs, cursor, err := r.ListRuns(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		for _, run := range runs {
+			if run.Id != id {
+				continue
+			}
+			if run.TaskId == "" {
+				return nil, errors.New("Workflows API returned invalid run identity")
+			}
+			if _, err := r.GetTask(ctx, run.TaskId); err != nil {
+				return nil, err
+			}
+			return &run, nil
+		}
+		if len(runs) == 0 || cursor == nil || *cursor == "" {
+			return nil, errors.New("task run not found in the selected workspace")
+		}
+		if seen[*cursor] {
+			return nil, errors.New("Workflows API returned a repeated task run cursor")
+		}
+		seen[*cursor] = true
+		p.Cursor = cursor
+	}
 }
 
 // Lists always include the selected workspace. Filters and cursor are passed

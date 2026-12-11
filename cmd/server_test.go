@@ -1012,7 +1012,7 @@ func TestOnlyReadOnlyToolsInferWorkspaceFromResources(t *testing.T) {
 		if readOnly == nil || !*readOnly {
 			continue
 		}
-		for _, param := range []string{"serviceId", "postgresId", "keyValueId", "blueprintId", "resourceId", "resource"} {
+		for _, param := range []string{"serviceId", "postgresId", "keyValueId", "blueprintId", "workflowId", "resourceId", "resource"} {
 			if _, ok := tool.Tool.InputSchema.Properties[param]; ok {
 				inferring = append(inferring, tool.Tool.Name)
 				break
@@ -1021,8 +1021,9 @@ func TestOnlyReadOnlyToolsInferWorkspaceFromResources(t *testing.T) {
 	}
 
 	require.ElementsMatch(t, []string{
-		"get_blueprint", "get_deploy", "get_key_value", "get_metrics", "get_postgres", "get_service",
-		"list_deploys", "list_environment_variables", "list_events", "list_log_label_values", "list_logs",
+		"get_blueprint", "get_deploy", "get_key_value", "get_metrics", "get_postgres", "get_service", "get_workflow",
+		"list_deploys", "list_environment_variables", "list_events", "list_flow_runs", "list_flows",
+		"list_log_label_values", "list_logs", "list_workflow_runs", "list_workflow_tasks", "list_workflow_versions",
 		"query_render_postgres",
 	}, inferring)
 }
@@ -1716,12 +1717,34 @@ func TestServerInstructionsAdvertiseFeedbackOnlyWhenEnabled(t *testing.T) {
 
 	t.Run("disabled", func(t *testing.T) {
 		result := initialize(t, newMCPServer(nil))
+		assert.Contains(t, result.Instructions, "create_workflow")
+		assert.Contains(t, result.Instructions, "create_web_service")
+		assert.Contains(t, result.Instructions, "create_cron_job")
 		assert.NotContains(t, result.Instructions, feedback.ToolName)
 	})
 
 	t.Run("enabled", func(t *testing.T) {
-		result := initialize(t, newMCPServer(nil, withServerOptions(server.WithInstructions(feedback.ServerInstructions))))
+		result := initialize(t, newMCPServer(nil, withInstructions(feedback.ServerInstructions)))
+		assert.Contains(t, result.Instructions, "create_workflow")
 		assert.Contains(t, result.Instructions, feedback.ToolName)
+	})
+
+	t.Run("enabled with workflows-feedback experiment", func(t *testing.T) {
+		t.Setenv(feedback.WebhookURLEnvKey, "https://hooks.slack.com/services/x")
+		t.Setenv(featuresEnabledEnv, featureWorkflowsFeedback)
+		fb, err := feedback.FromEnv(nil, "", nil, feedbackOptions())
+		require.NoError(t, err)
+		result := initialize(t, newMCPServer(nil, withInstructions(fb.Instructions)))
+		assert.Contains(t, result.Instructions, "create_workflow")
+		assert.Contains(t, result.Instructions, feedback.ToolName)
+		assert.Contains(t, result.Instructions, "decide against using Render Workflows")
+	})
+
+	t.Run("stdio includes resource instructions", func(t *testing.T) {
+		mcpServer, _ := newStdioServer(nil)
+		result := initialize(t, mcpServer)
+		assert.Contains(t, result.Instructions, "create_workflow")
+		assert.NotContains(t, result.Instructions, feedback.ToolName)
 	})
 }
 

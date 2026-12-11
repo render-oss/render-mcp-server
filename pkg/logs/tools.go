@@ -276,7 +276,7 @@ func listLogLabelValues(logRepo *LogRepo) server.ServerTool {
 			),
 			mcp.WithArray("resource",
 				mcp.Required(),
-				mcp.Description("Filter by resource. A resource is the id of a server, cronjob, job, postgres, or redis."),
+				mcp.Description("Filter by resource. A resource is the id of a server, cronjob, job, workflow, postgres, or redis."),
 				mcp.Items(map[string]interface{}{
 					"type": "string",
 				}),

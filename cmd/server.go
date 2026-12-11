@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -40,6 +41,14 @@ import (
 const (
 	httpSessionIdleTTL      = 30 * time.Minute
 	maxHTTPRequestBodyBytes = 5 << 20
+
+	// baseServerInstructions reaches the agent's context at MCP initialize on
+	// both HTTP and stdio so agents pick the right Render resource type up front.
+	baseServerInstructions = "Choosing a Render resource: use Render Workflows (`create_workflow`) for durable execution, " +
+		"multi-step pipelines, AI agent orchestration, fan-out, automatic retries, or long-running/on-demand background jobs " +
+		"written in TypeScript (`@renderinc/sdk/workflows`) or Python (`render`). Use `create_web_service` for HTTP/public web apps, " +
+		"`create_static_site` for static sites, and `create_cron_job` for simple recurring schedules. For untouched third-party " +
+		"queue workers (such as Celery or BullMQ) or multi-service stacks, use a Blueprint (`create_blueprint`)."
 )
 
 func Serve(transport string) *server.MCPServer {
@@ -77,9 +86,9 @@ func Serve(transport string) *server.MCPServer {
 		var feedbackOpts []mcpServerOption
 		if fb != nil {
 			feedbackOpts = append(feedbackOpts,
-				// Server instructions reach the agent's context at initialize, so
-				// agents learn about feedback before they read the tool list.
-				withServerOptions(server.WithInstructions(fb.Instructions)),
+				// Append feedback instructions to base server instructions so
+				// agents receive both resource-selection and feedback guidance.
+				withInstructions(fb.Instructions),
 				withHooks(fb.AddHooks),
 			)
 			logging.Info("feedback tool enabled",
@@ -160,12 +169,33 @@ func toolCallLogLevelFromEnv() slog.Level {
 type mcpServerOption func(*mcpServerConfig)
 
 type mcpServerConfig struct {
-	opts     []server.ServerOption
-	addHooks []func(*server.Hooks)
+	opts         []server.ServerOption
+	addHooks     []func(*server.Hooks)
+	instructions []string
 }
 
 func withServerOptions(opts ...server.ServerOption) mcpServerOption {
 	return func(c *mcpServerConfig) { c.opts = append(c.opts, opts...) }
+}
+
+// withInstructions appends additional instructions to baseServerInstructions.
+// Passing server.WithInstructions through withServerOptions would replace them.
+func withInstructions(text string) mcpServerOption {
+	return func(c *mcpServerConfig) {
+		if trimmed := strings.TrimSpace(text); trimmed != "" {
+			c.instructions = append(c.instructions, trimmed)
+		}
+	}
+}
+
+func composeServerInstructions(extra ...string) string {
+	parts := []string{baseServerInstructions}
+	for _, s := range extra {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // withHooks adds hooks alongside the logging hooks. Passing server.WithHooks
@@ -186,6 +216,7 @@ func newMCPServer(apiClient *client.ClientWithResponses, extras ...mcpServerOpti
 		add(hooks)
 	}
 	mcpServerOpts := []server.ServerOption{
+		server.WithInstructions(composeServerInstructions(conf.instructions...)),
 		server.WithHooks(hooks),
 		server.WithToolHandlerMiddleware(logging.ToolCallMiddleware),
 	}
@@ -264,6 +295,9 @@ func buildWorkspaceScopedTools(c *client.ClientWithResponses) []server.ServerToo
 	tools = append(tools, blueprint.Tools(c)...)
 
 	resolver := workspace.NewResolver(c)
+	if c != nil {
+		resolver.WorkflowClient = workflow.LimitResponses(c)
+	}
 	resolver.UseResourceWorkspace = resourceWorkspaceEnabled()
 	scopeTools := func(tools []server.ServerTool) []server.ServerTool {
 		return workspace.ScopeTools(resolver, workspace.AddWorkspaceIDParam(tools...)...)

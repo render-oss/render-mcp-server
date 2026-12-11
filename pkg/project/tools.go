@@ -50,9 +50,9 @@ func listProjects(projectRepo *Repo) server.ServerTool {
 		Tool: mcp.NewTool("list_projects",
 			mcp.WithDescription("List the projects in the workspace. A project groups related services "+
 				"and datastores into environments, such as production and staging. Each project "+
-				"returns its environmentIds. Services, Postgres instances, and Key Value instances "+
+				"returns its environmentIds. Services, Workflows, Postgres instances, and Key Value instances "+
 				"report the environment they belong to as environmentId, so match those IDs against "+
-				"list_services, list_postgres_instances, and list_key_value to see what a project "+
+				"list_services, list_workflows, list_postgres_instances, and list_key_value to see what a project "+
 				"contains. A resource with no environmentId is not in any project. This tool "+
 				"returns environment IDs only, not environment names. One call returns at most "+
 				"32 KB of projects. When more exist, the response ends with a cursor: call "+

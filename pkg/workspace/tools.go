@@ -25,6 +25,7 @@ const (
 	cronJobResourceIDPrefix  = "crn-"
 	postgresResourceIDPrefix = "dpg-"
 	keyValueResourceIDPrefix = "red-"
+	workflowResourceIDPrefix = "wfl-"
 )
 
 type renderClient interface {
@@ -58,10 +59,27 @@ type renderClient interface {
 		blueprintID string,
 		reqEditors ...client.RequestEditorFn,
 	) (*client.RetrieveBlueprintResponse, error)
+	GetWorkflowWithResponse(
+		ctx context.Context,
+		workflowID string,
+		reqEditors ...client.RequestEditorFn,
+	) (*client.GetWorkflowResponse, error)
+}
+
+type workflowGetter interface {
+	GetWorkflowWithResponse(
+		ctx context.Context,
+		workflowID string,
+		reqEditors ...client.RequestEditorFn,
+	) (*client.GetWorkflowResponse, error)
 }
 
 type Resolver struct {
 	client renderClient
+	// WorkflowClient, when set, is used for GET /v1/workflows/{id} lookups so
+	// they share pkg/workflow's bounded response reader and header/error
+	// sanitization. Defaults to client when nil.
+	WorkflowClient workflowGetter
 	// UseResourceWorkspace lets read-only tools run in the workspace that owns
 	// the resources they name.
 	UseResourceWorkspace bool
@@ -185,12 +203,16 @@ func (r *Resolver) inferredWorkspace(ctx context.Context, request mcp.CallToolRe
 		{"postgresId", r.postgresOwner},
 		{"keyValueId", r.keyValueOwner},
 		{"blueprintId", r.blueprintOwner},
+		{"workflowId", r.workflowOwner},
 	} {
 		id, ok, err := validate.OptionalToolParam[string](request, param.name)
 		if err != nil {
 			return "", err
 		}
 		if ok && param.name == "serviceId" && !isServiceLookupID(id) {
+			return "", nil
+		}
+		if ok && param.name == "workflowId" && strings.TrimSpace(id) == "" {
 			return "", nil
 		}
 		if ok {
@@ -241,18 +263,19 @@ func (r *Resolver) inferredWorkspace(ctx context.Context, request mcp.CallToolRe
 	return workspaceID, nil
 }
 
-// isServiceLookupID reports whether a serviceId is worth looking up. Blank and
-// Postgres or Key Value IDs are left for the tool, which explains the mistake
-// better than the service lookup's bare 404.
+// isServiceLookupID reports whether a serviceId is worth looking up. Blank,
+// Postgres, Key Value, and Workflow IDs are left for the tool, which explains
+// the mistake better than the service lookup's bare 404.
 func isServiceLookupID(serviceID string) bool {
 	serviceID = strings.TrimSpace(serviceID)
 	return serviceID != "" &&
 		!strings.HasPrefix(serviceID, postgresResourceIDPrefix) &&
-		!strings.HasPrefix(serviceID, keyValueResourceIDPrefix)
+		!strings.HasPrefix(serviceID, keyValueResourceIDPrefix) &&
+		!strings.HasPrefix(serviceID, workflowResourceIDPrefix)
 }
 
-// prefixOwnerLookup returns the owner lookup for a service, Postgres or Key
-// Value ID, or nil for any other format.
+// prefixOwnerLookup returns the owner lookup for a service, Postgres, Key
+// Value, or Workflow ID, or nil for any other format.
 func (r *Resolver) prefixOwnerLookup(resourceID string) ownerLookup {
 	switch {
 	case strings.HasPrefix(resourceID, serviceResourceIDPrefix),
@@ -262,6 +285,8 @@ func (r *Resolver) prefixOwnerLookup(resourceID string) ownerLookup {
 		return r.postgresOwner
 	case strings.HasPrefix(resourceID, keyValueResourceIDPrefix):
 		return r.keyValueOwner
+	case strings.HasPrefix(resourceID, workflowResourceIDPrefix):
+		return r.workflowOwner
 	}
 	return nil
 }
@@ -292,6 +317,12 @@ func (r *Resolver) resourceOwner(ctx context.Context, request mcp.CallToolReques
 		return "", false, err
 	} else if ok {
 		return r.blueprintOwner(ctx, strings.TrimSpace(blueprintID))
+	}
+
+	if workflowID, ok, err := validate.OptionalToolParam[string](request, "workflowId"); err != nil {
+		return "", false, err
+	} else if ok && strings.TrimSpace(workflowID) != "" {
+		return r.workflowOwner(ctx, strings.TrimSpace(workflowID))
 	}
 
 	if resourceID, ok, err := validate.OptionalToolParam[string](request, "resourceId"); err != nil {
@@ -368,14 +399,33 @@ func (r *Resolver) blueprintOwner(ctx context.Context, blueprintID string) (stri
 	return blueprint.OwnerId, true, nil
 }
 
-// anyResourceOwner looks up a service, Postgres or Key Value resource by ID
-// and fails if none exists.
+func (r *Resolver) workflowOwner(ctx context.Context, workflowID string) (string, bool, error) {
+	wc := r.WorkflowClient
+	if wc == nil {
+		wc = r.client
+	}
+	response, err := wc.GetWorkflowWithResponse(ctx, workflowID)
+	if err != nil {
+		return "", false, fmt.Errorf("workflow %s: %w", workflowID, err)
+	}
+	if response.StatusCode() == 404 {
+		return "", false, nil
+	}
+	workflow, err := client.BodyFromResponse(ctx, response.JSON200, response)
+	if err != nil {
+		return "", false, fmt.Errorf("workflow %s: %w", workflowID, err)
+	}
+	return workflow.OwnerId, true, nil
+}
+
+// anyResourceOwner looks up a service, Postgres, Key Value, or Workflow resource
+// by ID and fails if none exists.
 func (r *Resolver) anyResourceOwner(ctx context.Context, resourceID string) (string, error) {
 	lookups := []ownerLookup{r.prefixOwnerLookup(resourceID)}
 	if lookups[0] == nil {
 		// Fall back to discovery for resource ID formats introduced after this
 		// server version.
-		lookups = []ownerLookup{r.serviceOwner, r.postgresOwner, r.keyValueOwner}
+		lookups = []ownerLookup{r.serviceOwner, r.postgresOwner, r.keyValueOwner, r.workflowOwner}
 	}
 	for _, lookup := range lookups {
 		if ownerID, found, err := lookup(ctx, resourceID); found || err != nil {

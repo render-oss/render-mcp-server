@@ -555,7 +555,8 @@ func createCronJob(serviceRepo *Repo) server.ServerTool {
 		Tool: mcp.NewTool("create_cron_job",
 			mcp.WithDescription("Create a new cron job in your Render account. "+
 				"A cron job is a scheduled task that runs on a recurring schedule specified using cron syntax. "+
-				"Cron jobs are ideal for background tasks like data processing, cleanup operations, sending emails, or generating reports. "+
+				"Cron jobs are ideal for simple recurring tasks like periodic cleanup operations, sending scheduled emails, or generating reports. "+
+				"For on-demand or multi-step durable background jobs, use create_workflow instead. "+
 				"By default, these services are automatically deployed when the specified branch is updated. "+
 				"This tool is currently limited to support only a subset of the cron job configuration parameters. "+
 				"Deploying prebuilt images from a container registry is not supported. "+

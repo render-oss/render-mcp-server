@@ -495,7 +495,7 @@ not be approved.
 
 ### Workflows
 
-Workflows tools let you create and deploy workflows, start flows, and inspect runs, results, steps, and logs.
+Workflows tools let you create, update, and deploy Render Workflows, start and cancel flow or task runs, and inspect runs, results, steps, and logs.
 
 - **list_workflows** - List workflows in the workspace
 
@@ -522,6 +522,8 @@ Workflows tools let you create and deploy workflows, start flows, and inspect ru
   - `workflowVersionId`: Workflow version ID (string, required)
   - `workspaceId`: Workspace to use (string, optional)
 
+  If a version reports `build_failed` or `registration_failed`, use `list_logs` with `workflowId` in `resource` to inspect logs.
+
 - **list_workflow_tasks** - List tasks registered by workflow versions
 
   - `workflowId`: Filter by workflow ID (string, optional)
@@ -546,12 +548,14 @@ Workflows tools let you create and deploy workflows, start flows, and inspect ru
   - `cursor`: Cursor from the preceding page (string, optional)
   - `workspaceId`: Workspace to use (string, optional)
 
-- **get_workflow_run** - Get a task run's status, errors, and attempts
+- **get_workflow_run** - Get a task run's status, workflow/version IDs, errors, attempts, and small inline results
 
   - `taskRunId`: Task run ID (string, required)
   - `workspaceId`: Workspace to use (string, optional)
 
-  Inputs and results are omitted. Use `get_workflow_run_results` to read results.
+  Inputs are omitted. For terminal runs, results up to 4 KiB are returned inline; larger results set `resultsTruncated: true`
+  (use `get_workflow_run_results` to read paged or per-attempt results). Use `list_logs` with `workflowId` as `resource` and
+  `taskRunId` as `taskRun` for logs.
 
 - **get_workflow_run_results** - Read a terminal task run's or attempt's results as paged JSON text
 
@@ -565,13 +569,13 @@ Workflows tools let you create and deploy workflows, start flows, and inspect ru
   A nonterminal run or attempt returns `ready: false`. Concatenate `content` until `nextOffset` is null, and check the
   returned status rather than treating `ready: true` as success.
 
-- **create_workflow** - Create a workflow from a Git repository
+- **create_workflow** - Create a Render Workflow from a Git repository
 
   - `name`: Workflow name (string, required)
   - `repo`: Git repository URL Render can clone, without credentials (string, required)
   - `runtime`: Workflow runtime (string, required). Accepted values: `node`, `python`.
-  - `buildCommand`: Dependency installation and build command (string, required)
-  - `runCommand`: Command that registers the workflow's tasks (string, required)
+  - `buildCommand`: Dependency installation (including the Render SDK) and build command (string, required)
+  - `runCommand`: Command that runs the entrypoint registering the workflow's flows and tasks with the Render SDK (string, required)
   - `branch`: Repository branch; omit for the default branch (string, optional)
   - `rootDir`: Repository subdirectory; omit for the repository root (string, optional)
   - `region`: Workflow region (string, optional; default `oregon`). Accepted values: `oregon`, `frankfurt`, `singapore`, `ohio`, `virginia`.
@@ -579,11 +583,26 @@ Workflows tools let you create and deploy workflows, start flows, and inspect ru
   - `envVars`: Environment variables for builds and task execution (array of objects, optional). Each object requires string `key` and `value`; empty values are allowed.
   - `workspaceId`: Workspace to use (string, optional)
 
-  The Render SDK currently supports defining tasks and flows in TypeScript (`node`) and Python (`python`).
+  Render Workflows requires the Render SDK in the repository (`@renderinc/sdk/workflows` for `node`; `render` on Python 3.11+ for `python`).
   Workflows also supports Docker, but `create_workflow` does not currently support creating Docker-based workflows.
 
-  Creation starts an initial build unless `autoDeploy` is `off`. It does not start a task run. If creation times
-  out, use `list_workflows` to check whether the workflow exists before retrying.
+  Creation starts an initial build unless `autoDeploy` is `off`. It does not start a flow or task run. If creation times
+  out or returns a 5xx error, use `list_workflows` to check whether the workflow exists before retrying.
+
+- **update_workflow** - Update an existing Render Workflow's configuration
+
+  - `workflowId`: Workflow ID (string, required)
+  - `name`: New workflow name (string, optional)
+  - `repo`: New Git repository URL Render can clone (string, optional)
+  - `branch`: New repository branch; pass `""` to reset to the default branch (string, optional)
+  - `rootDir`: New repository subdirectory; pass `""` to clear back to the repository root (string, optional)
+  - `runtime`: New workflow runtime (string, optional). Accepted values: `node`, `python`.
+  - `buildCommand`: New dependency installation and build command (string, optional)
+  - `runCommand`: New command that registers the workflow's flows and tasks (string, optional)
+  - `autoDeploy`: Deployment trigger (string, optional). Accepted values: `commit`, `checksPass`, `off`.
+  - `workspaceId`: Workspace to use (string, optional)
+
+  Supply at least one field to update besides `workflowId`. Omitted fields remain unchanged.
 
 - **create_workflow_version** - Request deployment of a new version of an existing workflow
 
@@ -594,15 +613,33 @@ Workflows tools let you create and deploy workflows, start flows, and inspect ru
   Skip this after creation or a push when automatic deployment is expected. Acceptance does not mean readiness;
   use `get_workflow_version` or `list_workflow_versions` to check progress.
 
+- **start_task_run** - Start a run of a registered task
+
+  - `task`: Task ID (`tsk-...`) or task slug (`workflow-slug/task-name` or `workflow-slug/task-name:version`) (string, required)
+  - `input`: Positional arguments as an array or named arguments as an object (array or object, optional)
+  - `idempotencyKey`: Optional, recommended fresh UUID for this run; reuse the same key after a timeout or disconnect (string, optional)
+  - `workspaceId`: Workspace to use (string, optional)
+
+  Wait for the selected workflow version to become ready before starting a run. Poll `get_workflow_run`, then read
+  results and logs. A repeated idempotency key within 24 hours returns the first run.
+
+- **cancel_task_run** - Request cancellation of an in-progress task run
+
+  - `taskRunId`: Task run ID (string, required)
+  - `workspaceId`: Workspace to use (string, optional)
+
+  Cancellation cannot be undone.
+
 - **list_flows** - List flows registered by workflow versions
 
+  - `workflowId`: Filter by workflow ID (string, optional)
   - `workflowVersionId`: Filter by workflow version ID (string, optional)
   - `flowSlug`: Filter by workflow-slug/flow-name, optionally with `:version` (string, optional)
   - `limit`: Maximum flows in this page (number, optional, 1 to 100; default `20`)
   - `cursor`: Cursor from the preceding page (string, optional)
   - `workspaceId`: Workspace to use (string, optional)
 
-  To run a specific version, filter by `workflowVersionId`, then pass the returned flow ID to `start_flow_run`.
+  To run a specific version, filter by `workflowId` or `workflowVersionId`, then pass the returned flow ID or slug to `start_flow_run`.
 
 - **get_flow** - Get a registered flow and its workflow version
 
@@ -620,13 +657,14 @@ Workflows tools let you create and deploy workflows, start flows, and inspect ru
   - `cursor`: Cursor from the preceding page (string, optional)
   - `workspaceId`: Workspace to use (string, optional)
 
-- **get_flow_run** - Get a flow run's status, errors, error details, and attempts
+- **get_flow_run** - Get a flow run's status, workflow/version IDs, errors, error details, attempts, and small inline results
 
   - `flowRunId`: Flow run ID (string, required)
   - `workspaceId`: Workspace to use (string, optional)
 
-  Inputs and results are omitted. Use `get_flow_run_results` for results, `list_flow_run_steps` for steps, and
-  `list_logs` with the workflow ID as `resource` and this run ID as `taskRun` for logs.
+  Inputs are omitted. For terminal runs, results up to 4 KiB are returned inline; larger results set `resultsTruncated: true`
+  (use `get_flow_run_results` for paged results). Use `list_flow_run_steps` for steps, and `list_logs` with `workflowId` as
+  `resource` and this run ID as `taskRun` for logs.
 
 - **get_flow_run_results** - Read a terminal flow run's results as paged JSON text
 
@@ -654,9 +692,9 @@ Workflows tools let you create and deploy workflows, start flows, and inspect ru
 
 - **start_flow_run** - Start a run of a registered flow
 
-  - `flow`: Exact flow ID (`flw-...`), not a slug (string, required)
+  - `flow`: Flow ID (`flw-...`) or flow slug (`workflow-slug/flow-name` or `workflow-slug/flow-name:version`) (string, required)
   - `input`: Positional arguments as an array or named arguments as an object (array or object, optional)
-  - `idempotencyKey`: Fresh UUID for this run; reuse the same key after a timeout or disconnect (string, optional)
+  - `idempotencyKey`: Optional, recommended fresh UUID for this run; reuse the same key after a timeout or disconnect (string, optional)
   - `workspaceId`: Workspace to use (string, optional)
 
   Wait for the selected workflow version to become ready before starting a run. Poll `get_flow_run`, then read

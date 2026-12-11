@@ -17,6 +17,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	workflowclient "github.com/render-oss/render-mcp-server/pkg/client/workflows"
+	"github.com/render-oss/render-mcp-server/pkg/config"
 	"github.com/render-oss/render-mcp-server/pkg/session"
 	"github.com/stretchr/testify/require"
 )
@@ -141,8 +142,9 @@ func TestExactLookupsEnforceWorkspace(t *testing.T) {
 					require.Contains(t, text, "PRIVATE_TASK_ERROR")
 					require.Contains(t, text, "PRIVATE_ATTEMPT")
 					require.NotContains(t, text, "PRIVATE_INPUT")
-					require.NotContains(t, text, "PRIVATE_RESULT")
-					require.NotContains(t, text, `"results"`)
+					require.Contains(t, text, `"workflowId":"wfl-a"`)
+					require.Contains(t, text, `"workflowVersionId":"wfv-a"`)
+					require.Contains(t, text, `"results":["PRIVATE_RESULT"]`)
 				}
 			})
 		}
@@ -322,15 +324,103 @@ func TestDeadlineAndCancellation(t *testing.T) {
 	})
 }
 
+func TestGetWorkflowRunInlineResultsAndWorkspaceError(t *testing.T) {
+	t.Run("small terminal results are returned inline preserving large integers", func(t *testing.T) {
+		r := &runDetails{
+			Run:     Run{TaskRun: workflowclient.TaskRun{Id: "trn-a", Status: workflowclient.Completed}},
+			Results: json.RawMessage(`[9007199254740993, "ok"]`),
+		}
+		meta := runMetadata(r)
+		require.False(t, meta.ResultsTruncated)
+		require.Equal(t, `[9007199254740993,"ok"]`, string(meta.Results))
+	})
+
+	t.Run("oversized terminal results are omitted with resultsTruncated", func(t *testing.T) {
+		r := &runDetails{
+			Run:     Run{TaskRun: workflowclient.TaskRun{Id: "trn-a", Status: workflowclient.Completed}},
+			Results: json.RawMessage(`["` + strings.Repeat("a", maxInlineResultBytes+1) + `"]`),
+		}
+		meta := runMetadata(r)
+		require.True(t, meta.ResultsTruncated)
+		require.Nil(t, meta.Results)
+	})
+
+	t.Run("nonterminal runs omit results without truncation flag", func(t *testing.T) {
+		r := &runDetails{
+			Run:     Run{TaskRun: workflowclient.TaskRun{Id: "trn-a", Status: workflowclient.Running}},
+			Results: json.RawMessage(`["partial"]`),
+		}
+		meta := runMetadata(r)
+		require.False(t, meta.ResultsTruncated)
+		require.Nil(t, meta.Results)
+	})
+
+	t.Run("workspaceOwner returns config.ErrNoWorkspace when workspace is empty", func(t *testing.T) {
+		_, err := workspaceOwner(session.ContextWithWorkspace(t.Context(), ""))
+		require.ErrorIs(t, err, config.ErrNoWorkspace)
+	})
+}
+
+func TestVersionFailureDiagnosticHint(t *testing.T) {
+	for _, tc := range []struct {
+		status   workflowclient.WorkflowVersionStatus
+		wantHint bool
+	}{
+		{workflowclient.Ready, false},
+		{workflowclient.Building, false},
+		{workflowclient.BuildFailed, true},
+		{workflowclient.RegistrationFailed, true},
+	} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			c := fixtureClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/workflows/wfl-a":
+					fmt.Fprint(w, `{"id":"wfl-a","ownerId":"tea-a"}`)
+				case "/workflowversions/wfv-a":
+					fmt.Fprintf(w, `{"id":"wfv-a","workflowId":"wfl-a","status":%q}`, tc.status)
+				case "/workflowversions":
+					fmt.Fprintf(w, `[{"workflowVersion":{"id":"wfv-a","workflowId":"wfl-a","status":%q},"cursor":"c1"}]`, tc.status)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+
+			getRes := invoke(t, c, "get_workflow_version", map[string]any{"workflowVersionId": "wfv-a"})
+			require.False(t, getRes.IsError)
+			getText := resultText(t, getRes)
+			require.Equal(t, tc.wantHint, strings.Contains(getText, "nextStep"))
+			if tc.wantHint {
+				require.Contains(t, getText, "list_logs")
+			}
+
+			listRes := invoke(t, c, "list_workflow_versions", map[string]any{"workflowId": "wfl-a"})
+			require.False(t, listRes.IsError)
+			listText := resultText(t, listRes)
+			require.Equal(t, tc.wantHint, strings.Contains(listText, "nextStep"))
+			if tc.wantHint {
+				require.Contains(t, listText, "list_logs")
+			}
+		})
+	}
+}
+
 func TestToolAnnotationsAndNames(t *testing.T) {
 	tools := Tools(nil, Options{})
-	require.Len(t, tools, 20)
-	writes := map[string]bool{"create_workflow": true, "create_workflow_version": true, "start_flow_run": true, "cancel_flow_run": true}
-	destructive := map[string]bool{"create_workflow_version": true, "cancel_flow_run": true}
+	require.Len(t, tools, 23)
+	writes := map[string]bool{
+		"create_workflow": true, "update_workflow": true, "create_workflow_version": true,
+		"start_task_run": true, "cancel_task_run": true,
+		"start_flow_run": true, "cancel_flow_run": true,
+	}
+	destructive := map[string]bool{
+		"update_workflow": true, "create_workflow_version": true,
+		"cancel_task_run": true, "cancel_flow_run": true,
+	}
 	counts := make(map[string]int)
 	for _, v := range tools {
 		counts[v.Tool.Name]++
 		write := writes[v.Tool.Name]
+		require.NotEmpty(t, v.Tool.Annotations.Title, v.Tool.Name)
 		require.Equal(t, !write, *v.Tool.Annotations.ReadOnlyHint, v.Tool.Name)
 		require.Equal(t, destructive[v.Tool.Name], *v.Tool.Annotations.DestructiveHint, v.Tool.Name)
 		require.Equal(t, !write, *v.Tool.Annotations.IdempotentHint, v.Tool.Name)
@@ -339,7 +429,8 @@ func TestToolAnnotationsAndNames(t *testing.T) {
 	for _, name := range []string{
 		"list_workflows", "get_workflow", "list_workflow_versions", "get_workflow_version",
 		"list_workflow_tasks", "get_workflow_task", "list_workflow_runs", "get_workflow_run",
-		"get_workflow_run_results", "create_workflow", "create_workflow_version",
+		"get_workflow_run_results", "create_workflow", "update_workflow", "create_workflow_version",
+		"start_task_run", "cancel_task_run",
 		"list_flows", "get_flow", "list_flow_runs", "get_flow_run", "get_flow_run_results",
 		"list_flow_run_steps", "get_flow_run_step", "start_flow_run", "cancel_flow_run",
 	} {
