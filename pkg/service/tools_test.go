@@ -675,6 +675,102 @@ func TestCreateServiceRuntimeValidation(t *testing.T) {
 	}
 }
 
+func TestCreateServiceSchemaAdvertisesRootDirAndHealthCheckPath(t *testing.T) {
+	for _, tool := range []mcp.Tool{createWebService(nil).Tool, createStaticSite(nil).Tool, createCronJob(nil).Tool} {
+		assert.Contains(t, tool.InputSchema.Properties, "rootDir", tool.Name)
+	}
+	assert.Contains(t, createWebService(nil).Tool.InputSchema.Properties, "healthCheckPath")
+}
+
+func TestCreateServiceRootDir(t *testing.T) {
+	tests := []struct {
+		name      string
+		rootDir   *string
+		want      *string
+		wantError string
+	}{
+		{name: "omitted", rootDir: nil, want: nil},
+		{name: "subdirectory", rootDir: pointers.From("backend"), want: pointers.From("backend")},
+		{name: "padded subdirectory is trimmed", rootDir: pointers.From(" backend "), want: pointers.From("backend")},
+		{name: "absolute path", rootDir: pointers.From("/backend"), wantError: "rootDir must be a subdirectory path"},
+		{name: "padded absolute path", rootDir: pointers.From(" /backend"), wantError: "rootDir must be a subdirectory path"},
+		{name: "blank", rootDir: pointers.From("  "), wantError: "rootDir must be a subdirectory path"},
+	}
+
+	ctx := createTestContext(t, "own-123")
+	for name, buildRequest := range map[string]func(context.Context, mcp.CallToolRequest) (*client.CreateServiceJSONRequestBody, error){
+		"web service": createValidatedWebServiceRequest,
+		"static site": createValidatedStaticSiteRequest,
+		"cron job":    createValidatedCronJobRequest,
+	} {
+		for _, tt := range tests {
+			t.Run(name+"/"+tt.name, func(t *testing.T) {
+				args := map[string]any{
+					"name":         "test-service",
+					"runtime":      "node",
+					"buildCommand": "npm install",
+					"startCommand": "npm start",
+					"schedule":     "0 * * * *",
+				}
+				if tt.rootDir != nil {
+					args["rootDir"] = *tt.rootDir
+				}
+				request := mcp.CallToolRequest{}
+				request.Params.Arguments = args
+
+				body, err := buildRequest(ctx, request)
+				if tt.wantError != "" {
+					require.ErrorContains(t, err, tt.wantError)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, body.RootDir)
+			})
+		}
+	}
+}
+
+func TestCreateWebServiceHealthCheckPath(t *testing.T) {
+	tests := []struct {
+		name      string
+		path      *string
+		want      *string
+		wantError string
+	}{
+		{name: "omitted", path: nil, want: nil},
+		{name: "absolute path", path: pointers.From("/healthz"), want: pointers.From("/healthz")},
+		{name: "missing leading slash", path: pointers.From("healthz"), wantError: "healthCheckPath must start with '/'"},
+		{name: "empty", path: pointers.From(""), wantError: "Omit it to create the service without a health check"},
+	}
+
+	ctx := createTestContext(t, "own-123")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := map[string]any{
+				"name":         "test-service",
+				"runtime":      "node",
+				"buildCommand": "npm install",
+				"startCommand": "npm start",
+			}
+			if tt.path != nil {
+				args["healthCheckPath"] = *tt.path
+			}
+			request := mcp.CallToolRequest{}
+			request.Params.Arguments = args
+
+			body, err := createValidatedWebServiceRequest(ctx, request)
+			if tt.wantError != "" {
+				require.ErrorContains(t, err, tt.wantError)
+				return
+			}
+			require.NoError(t, err)
+			details, err := body.ServiceDetails.AsWebServiceDetailsPOST()
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, details.HealthCheckPath)
+		})
+	}
+}
+
 func TestCreateCronJobToolRejectsInvalidSchedule(t *testing.T) {
 	ctx := createTestContext(t, "own-123")
 

@@ -166,6 +166,12 @@ func getService(serviceRepo *Repo) server.ServerTool {
 	}
 }
 
+var rootDirOption = mcp.WithString("rootDir",
+	mcp.Description("Repository subdirectory that contains the app, for example 'backend' in a monorepo. "+
+		"Commands run from this directory, paths such as dockerfilePath, dockerContext and publishPath are relative to it, and auto-deploy only triggers on changes inside it. "+
+		"Use this instead of prefixing commands with 'cd <dir> &&'. Omit for the repository root."),
+)
+
 func createWebService(serviceRepo *Repo) server.ServerTool {
 	return server.ServerTool{
 		Tool: mcp.NewTool("create_web_service",
@@ -193,6 +199,7 @@ func createWebService(serviceRepo *Repo) server.ServerTool {
 			mcp.WithString("branch",
 				mcp.Description("The repository branch to deploy. This branch will be deployed when you manually trigger deploys and when auto-deploy is enabled. If left empty, this will fall back to the default branch of the repository."),
 			),
+			rootDirOption,
 			mcp.WithString("autoDeploy",
 				mcp.Description("Whether to automatically deploy the service when the specified branch is updated. Defaults to 'yes'."),
 				mcp.Enum(string(client.AutoDeployYes), string(client.AutoDeployNo)),
@@ -214,12 +221,15 @@ func createWebService(serviceRepo *Repo) server.ServerTool {
 			mcp.WithString("startCommand",
 				mcp.Description("The command used to start your service. For example, 'npm start' for Node.js or 'gunicorn app:app' for Python. Required unless runtime is 'docker'."),
 			),
+			mcp.WithString("healthCheckPath",
+				mcp.Description("Path Render requests to check that a new deploy is healthy before routing traffic to it, for example '/healthz'. Must start with '/'. Omit it to create the service without a health check."),
+			),
 			mcp.WithString("dockerfilePath",
-				mcp.Description("Path to the Dockerfile, relative to the repository root. Defaults to './Dockerfile'. Applies when runtime is 'docker'."),
+				mcp.Description("Path to the Dockerfile, relative to rootDir (the repository root when rootDir is omitted). Defaults to './Dockerfile'. Applies when runtime is 'docker'."),
 				mcp.DefaultString("./Dockerfile"),
 			),
 			mcp.WithString("dockerContext",
-				mcp.Description("Build context directory, relative to the repository root. Defaults to '.'. Applies when runtime is 'docker'."),
+				mcp.Description("Build context directory, relative to rootDir (the repository root when rootDir is omitted). Defaults to '.'. Applies when runtime is 'docker'."),
 				mcp.DefaultString("."),
 			),
 			mcp.WithString("dockerCommand",
@@ -305,6 +315,15 @@ func createValidatedWebServiceRequest(ctx context.Context, request mcp.CallToolR
 		return nil, err
 	} else if ok {
 		webServiceDetailsPOST.Region = (*client.Region)(&region)
+	}
+
+	if path, ok, err := validate.OptionalToolParam[string](request, "healthCheckPath"); err != nil {
+		return nil, err
+	} else if ok {
+		if !strings.HasPrefix(path, "/") {
+			return nil, fmt.Errorf("healthCheckPath must start with '/', for example '/healthz'; got %q. Omit it to create the service without a health check", path)
+		}
+		webServiceDetailsPOST.HealthCheckPath = &path
 	}
 
 	serviceDetails := client.ServicePOST_ServiceDetails{}
@@ -436,6 +455,16 @@ func validatedCreateServiceRequest(ctx context.Context, request mcp.CallToolRequ
 		requestBody.AutoDeploy = (*client.AutoDeploy)(&autoDeploy)
 	}
 
+	if rootDir, ok, err := validate.OptionalToolParam[string](request, "rootDir"); err != nil {
+		return nil, err
+	} else if ok {
+		rootDir = strings.TrimSpace(rootDir)
+		if rootDir == "" || strings.HasPrefix(rootDir, "/") {
+			return nil, fmt.Errorf("rootDir must be a subdirectory path relative to the repository root, for example 'backend'; got %q. Omit it to use the repository root", rootDir)
+		}
+		requestBody.RootDir = &rootDir
+	}
+
 	if envVars, ok, err := validate.EnvVars(request); err != nil {
 		return nil, err
 	} else if ok {
@@ -471,6 +500,7 @@ func createStaticSite(serviceRepo *Repo) server.ServerTool {
 			mcp.WithString("branch",
 				mcp.Description("The repository branch to deploy. This branch will be deployed when you manually trigger deploys and when auto-deploy is enabled. If left empty, this will fall back to the default branch of the repository."),
 			),
+			rootDirOption,
 			mcp.WithString("autoDeploy",
 				mcp.Description("Whether to automatically deploy the service when the specified branch is updated. Defaults to 'yes'."),
 				mcp.Enum(string(client.AutoDeployYes), string(client.AutoDeployNo)),
@@ -585,6 +615,7 @@ func createCronJob(serviceRepo *Repo) server.ServerTool {
 			mcp.WithString("branch",
 				mcp.Description("The repository branch to deploy. This branch will be deployed when you manually trigger deploys and when auto-deploy is enabled. If left empty, this will fall back to the default branch of the repository."),
 			),
+			rootDirOption,
 			mcp.WithString("autoDeploy",
 				mcp.Description("Whether to automatically deploy the cron job when the specified branch is updated. Defaults to 'yes'."),
 				mcp.Enum(string(client.AutoDeployYes), string(client.AutoDeployNo)),
@@ -607,11 +638,11 @@ func createCronJob(serviceRepo *Repo) server.ServerTool {
 				mcp.Description("The command that runs when your cron job executes. For example, 'node scripts/cleanup.js' for Node.js or 'python scripts/process_data.py' for Python. Required unless runtime is 'docker'."),
 			),
 			mcp.WithString("dockerfilePath",
-				mcp.Description("Path to the Dockerfile, relative to the repository root. Defaults to './Dockerfile'. Applies when runtime is 'docker'."),
+				mcp.Description("Path to the Dockerfile, relative to rootDir (the repository root when rootDir is omitted). Defaults to './Dockerfile'. Applies when runtime is 'docker'."),
 				mcp.DefaultString("./Dockerfile"),
 			),
 			mcp.WithString("dockerContext",
-				mcp.Description("Build context directory, relative to the repository root. Defaults to '.'. Applies when runtime is 'docker'."),
+				mcp.Description("Build context directory, relative to rootDir (the repository root when rootDir is omitted). Defaults to '.'. Applies when runtime is 'docker'."),
 				mcp.DefaultString("."),
 			),
 			mcp.WithString("dockerCommand",

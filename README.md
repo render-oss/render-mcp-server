@@ -107,11 +107,13 @@ resources, such as `trigger_deploy`, always need the `workspaceId` the user conf
     - `docker`
   - `buildCommand`: Command used to build your service (string, required unless runtime is `docker`)
   - `startCommand`: Command used to start your service (string, required unless runtime is `docker`)
-  - `dockerfilePath`: Path to the Dockerfile relative to the repository root (string, optional). Defaults to `./Dockerfile`. Applies when runtime is `docker`.
-  - `dockerContext`: Build context directory relative to the repository root (string, optional). Defaults to `.`. Applies when runtime is `docker`.
+  - `healthCheckPath`: Path Render requests to check a new deploy is healthy, for example `/healthz` (string, optional). Must start with `/`; omit it for no health check.
+  - `dockerfilePath`: Path to the Dockerfile relative to `rootDir`, or the repository root when `rootDir` is omitted (string, optional). Defaults to `./Dockerfile`. Applies when runtime is `docker`.
+  - `dockerContext`: Build context directory relative to `rootDir`, or the repository root when `rootDir` is omitted (string, optional). Defaults to `.`. Applies when runtime is `docker`.
   - `dockerCommand`: Override for the image's startup command (string, optional). When omitted, uses the Dockerfile's `ENTRYPOINT` and `CMD`. An empty string also uses that default. Applies when runtime is `docker`.
   - `repo`: Repository containing source code (string, optional)
   - `branch`: Repository branch to deploy (string, optional)
+  - `rootDir`: Repository subdirectory containing the app (string, optional). Commands run from it, Docker and publish paths are relative to it, and auto-deploy only triggers on changes inside it. Omit for the repository root.
   - `plan`: Plan for your service (string, optional). Accepted values:
     - `starter`
     - `standard`
@@ -138,6 +140,7 @@ resources, such as `trigger_deploy`, always need the `workspaceId` the user conf
   - `buildCommand`: Command to build your app (string, required)
   - `repo`: Repository containing source code (string, optional)
   - `branch`: Repository branch to deploy (string, optional)
+  - `rootDir`: Repository subdirectory containing the app (string, optional). Commands run from it, Docker and publish paths are relative to it, and auto-deploy only triggers on changes inside it. Omit for the repository root.
   - `autoDeploy`: Whether to automatically deploy the service (string, optional). Defaults to `yes`. Accepted values:
     - `yes`: Enable automatic deployments
     - `no`: Disable automatic deployments
@@ -162,11 +165,12 @@ resources, such as `trigger_deploy`, always need the `workspaceId` the user conf
     - `docker`
   - `buildCommand`: Command used to build your cron job (string, required unless runtime is `docker`)
   - `startCommand`: Command that runs when your cron job executes (string, required unless runtime is `docker`)
-  - `dockerfilePath`: Path to the Dockerfile relative to the repository root (string, optional). Defaults to `./Dockerfile`. Applies when runtime is `docker`.
-  - `dockerContext`: Build context directory relative to the repository root (string, optional). Defaults to `.`. Applies when runtime is `docker`.
+  - `dockerfilePath`: Path to the Dockerfile relative to `rootDir`, or the repository root when `rootDir` is omitted (string, optional). Defaults to `./Dockerfile`. Applies when runtime is `docker`.
+  - `dockerContext`: Build context directory relative to `rootDir`, or the repository root when `rootDir` is omitted (string, optional). Defaults to `.`. Applies when runtime is `docker`.
   - `dockerCommand`: Override for the image's startup command (string, optional). When omitted, uses the Dockerfile's `ENTRYPOINT` and `CMD`. An empty string also uses that default. Applies when runtime is `docker`.
   - `repo`: Repository containing source code (string, optional)
   - `branch`: Repository branch to deploy (string, optional)
+  - `rootDir`: Repository subdirectory containing the app (string, optional). Commands run from it, Docker and publish paths are relative to it, and auto-deploy only triggers on changes inside it. Omit for the repository root.
   - `plan`: Plan for your cron job (string, optional). Accepted values:
     - `starter`
     - `standard`
