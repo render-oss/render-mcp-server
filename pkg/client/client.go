@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"strings"
 
 	"github.com/render-oss/render-mcp-server/pkg/authn"
 	"github.com/render-oss/render-mcp-server/pkg/cfg"
@@ -20,6 +21,19 @@ var ErrUnauthorized = errors.New("unauthorized")
 var ErrForbidden = errors.New("forbidden")
 
 const APIAuthHeader = "Render-MCP-Auth"
+
+// The API returns these 400 messages when it cannot fetch a repository, without
+// saying whether the cause is missing Git credentials, a missing branch, or a
+// missing file. Most reports trace back to credentials, so name that fix.
+var repoAccessErrorMessages = []string{
+	"could not be accessed",
+	"invalid or unfetchable",
+}
+
+const repoAccessHint = "If the repository is private, the user's Render account may not have Git deployment credentials " +
+	"with access to it. Before retrying, confirm the branch and file exist, then ask the user to connect their Git provider " +
+	"under Git Deployment Credentials in Account Settings (https://dashboard.render.com/u/settings#account-security) " +
+	"and grant the Render app access to this repository."
 
 func NewDefaultClient() (*ClientWithResponses, error) {
 	apiCfg, err := config.DefaultAPIConfig()
@@ -77,11 +91,23 @@ func ErrorFromResponse(ctx context.Context, v any) error {
 	var err error
 	if responseErr.Message != nil && *responseErr.Message != "" {
 		err = fmt.Errorf("received response code %d: %s", responseErr.Code, *responseErr.Message)
+		if responseErr.Code == http.StatusBadRequest && isRepoAccessError(*responseErr.Message) {
+			err = fmt.Errorf("%w. %s", err, repoAccessHint)
+		}
 	} else {
 		err = fmt.Errorf("received response code %d with empty message", responseErr.Code)
 	}
 	logging.From(ctx).WithError(err).Debug("render api: request failed")
 	return err
+}
+
+func isRepoAccessError(message string) bool {
+	for _, m := range repoAccessErrorMessages {
+		if strings.Contains(message, m) {
+			return true
+		}
+	}
+	return false
 }
 
 type ErrorWithCode struct {

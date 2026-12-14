@@ -91,6 +91,31 @@ func TestErrorFromResponse(t *testing.T) {
 			require.ErrorContains(t, err, "received response code 400: unknown error")
 		})
 
+		t.Run("adds a Git credentials hint to repository access errors", func(t *testing.T) {
+			for _, message := range []string{
+				"the repository, branch, or Blueprint file could not be accessed",
+				"passed in repository URL is invalid or unfetchable",
+			} {
+				body, _ := json.Marshal(map[string]string{"message": message})
+				err := client.ErrorFromResponse(ctx, &client.ListSnapshotsResponse{
+					Body:         body,
+					HTTPResponse: &http.Response{StatusCode: 400},
+				})
+
+				require.ErrorContains(t, err, "received response code 400: "+message)
+				require.ErrorContains(t, err, "Git Deployment Credentials")
+			}
+		})
+
+		t.Run("leaves other 400 errors unchanged", func(t *testing.T) {
+			err := client.ErrorFromResponse(ctx, &client.ListSnapshotsResponse{
+				Body:         []byte(`{"message":"failure"}`),
+				HTTPResponse: &http.Response{StatusCode: 400},
+			})
+
+			require.EqualError(t, err, "received response code 400: failure")
+		})
+
 		t.Run("when body has no message field", func(t *testing.T) {
 			err := client.ErrorFromResponse(ctx, &client.ListSnapshotsResponse{
 				Body:         []byte(`{}`),
