@@ -9,6 +9,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/render-oss/render-mcp-server/pkg/client"
+	"github.com/render-oss/render-mcp-server/pkg/config"
 	"github.com/render-oss/render-mcp-server/pkg/session"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -108,6 +109,14 @@ func TestGetSelectedWorkspaceReturnsSessionFallback(t *testing.T) {
 	assert.Contains(t, tool.Tool.Description, "session compatibility fallback")
 	assert.Contains(t, tool.Tool.Description, "explicit workspaceId")
 	assert.Equal(t, "The currently selected workspace is: tea-selected", resultText(t, result))
+}
+
+func TestGetSelectedWorkspaceExplainsRecoveryWhenNoneSelected(t *testing.T) {
+	result, err := getSelectedWorkspace().Handler(ownerTestContext(t), mcp.CallToolRequest{})
+
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	assert.Equal(t, config.ErrNoWorkspace.Error(), resultText(t, result))
 }
 
 func ownerTestContext(t *testing.T) context.Context {

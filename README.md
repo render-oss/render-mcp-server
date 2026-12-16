@@ -56,7 +56,8 @@ feature requests, bug reports, suggestions, comments, or concerns.
     existing callers of this deprecated tool keep working; new code should pass `workspaceId`
     on each resource tool call instead.
 
-- **get_selected_workspace** - Get the currently selected workspace
+- **get_selected_workspace** - Get the currently selected workspace. If none is selected, it
+  returns a normal result that says so and explains how to choose one.
   - No parameters required
 
 Every resource tool also accepts an optional `workspaceId`. After the user confirms a workspace from

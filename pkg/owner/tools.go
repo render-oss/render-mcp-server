@@ -3,11 +3,13 @@ package owner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/render-oss/render-mcp-server/pkg/client"
+	"github.com/render-oss/render-mcp-server/pkg/config"
 	"github.com/render-oss/render-mcp-server/pkg/pointers"
 	"github.com/render-oss/render-mcp-server/pkg/session"
 	"github.com/render-oss/render-mcp-server/pkg/validate"
@@ -105,7 +107,8 @@ func getSelectedWorkspace() server.ServerTool {
 	return server.ServerTool{
 		Tool: mcp.NewTool("get_selected_workspace",
 			mcp.WithDescription("Get the workspace stored in the session compatibility fallback. "+
-				"Request-scoped workspaces supplied with an explicit workspaceId are not reflected by this tool."),
+				"Request-scoped workspaces supplied with an explicit workspaceId are not reflected by this tool. "+
+				"When no workspace is selected, the result says so and explains how to choose one."),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
 				Title:           "Get selected workspace",
 				ReadOnlyHint:    pointers.From(true),
@@ -116,6 +119,11 @@ func getSelectedWorkspace() server.ServerTool {
 		),
 		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			workspace, err := session.FromContext(ctx).GetWorkspace(ctx)
+			if errors.Is(err, config.ErrNoWorkspace) {
+				// Some clients reduce error results to a bare code, so "nothing
+				// selected" is a normal answer here to keep the recovery steps visible.
+				return mcp.NewToolResultText(err.Error()), nil
+			}
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
