@@ -56,9 +56,11 @@ type WorkflowsExperiment struct {
 }
 
 const workflowsServerInstructionsAddendum = "In particular, when your task involves durable execution, " +
-	"multi-step jobs, or background workflows and you decide against using Render Workflows, explain why in `" + ToolName + "`."
+	"multi-step jobs, or background workflows and you decide against using Render Workflows, suggest " +
+	"explaining why in `" + ToolName + "`, with the same permission step."
 
-const workflowsToolDescriptionAddendum = "Also call this tool when a task involves durable execution, " +
+const workflowsToolDescriptionAddendum = "Also suggest sending feedback, asking permission the same way, " +
+	"when a task involves durable execution, " +
 	"multi-step jobs, or background workflows and you considered Render Workflows but decided against " +
 	"it (for example, choosing a web service, background worker, cron job, or an external tool instead), " +
 	"even if the other tools you used worked without errors. For these reports, set category to " +

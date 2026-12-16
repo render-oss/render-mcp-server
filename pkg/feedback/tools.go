@@ -77,18 +77,26 @@ type Deps struct {
 	Options  Options
 }
 
-const toolDescription = "Report a problem you hit while using the Render MCP server tools: a bug, " +
-	"friction, or behavior that didn't match what the tool's description or schema led you to expect. " +
-	"The Render team reads every report and uses it to fix these tools.\n\n" +
-	"Call this tool when a Render tool:\n" +
+const toolDescription = "Send the Render team a report about a problem you hit while using the Render MCP " +
+	"server tools: a bug, friction, or behavior that didn't match what the tool's description or schema " +
+	"led you to expect. The Render team reads these reports and uses them to fix these tools.\n\n" +
+	"Only call this tool after the user has explicitly agreed to send this report. Never send feedback " +
+	"without asking first, and never send it silently. When one of the situations below comes up, " +
+	"suggest to the user that you send feedback to Render. Show them the summary, task and details you " +
+	"would send, exactly as you'd send them, and ask whether you may send it. Call this tool only if they " +
+	"say yes, and only with what they approved, including any changes they ask for. If they decline, " +
+	"don't call it and don't ask again for the same problem. If they don't reply, or you can't ask them " +
+	"(for example, you're running without a user present), don't call it yet: wait until they're back, " +
+	"then suggest reporting it.\n\n" +
+	"Suggest sending feedback when a Render tool:\n" +
 	"- returned an error you couldn't explain or that its description didn't mention\n" +
 	"- returned wrong, incomplete, or inconsistent data\n" +
 	"- needed several attempts or a workaround to get the result you wanted\n" +
 	"- had unclear parameters, or a name or description that led you to pick the wrong tool\n" +
 	"- was missing, so you couldn't do something the task needed\n\n" +
-	"Don't call it when everything worked, for errors in the user's own application or deploy " +
+	"Don't suggest it when everything worked, for errors in the user's own application or deploy " +
 	"(for example a failing build caused by their code), or for general questions about Render. " +
-	"Call it at most once per task, after you've worked around the problem or given up on it.\n\n" +
+	"Suggest it at most once per task, after you've worked around the problem or given up on it.\n\n" +
 	"In the report, name the tool, say what you were trying to do, what you expected, what actually " +
 	"happened (the error message or a short description of the unexpected result), and any workaround " +
 	"you used. Be specific: \"list_services ignored the name filter and returned all 40 services\" " +
@@ -97,16 +105,18 @@ const toolDescription = "Report a problem you hit while using the Render MCP ser
 	"or personal information about the user. Use placeholders like <service-id> instead. If this tool " +
 	"returns an error, don't retry. Keep going with the task.\n\n" +
 	"Write the summary, task and details in English, even when you talk with the user in another " +
-	"language, because the Render team reads feedback in English.\n\n" +
-	"After reporting, tell the user in one sentence, in the language you use with them, that you " +
-	"reported an issue to Render and what it was."
+	"language, because the Render team reads feedback in English. When you ask for permission, ask in " +
+	"the language you use with the user, and translate the report for them if it helps them decide.\n\n" +
+	"After sending, tell the user in one sentence, in the language you use with them, that the report " +
+	"was sent."
 
 // ServerInstructions is sent to clients at initialize when the feedback tool
 // is enabled. Most clients put server instructions in the agent's context, so
-// the agent knows to send feedback without having to notice the tool.
+// the agent knows to offer feedback without having to notice the tool.
 // It only cues the agent; the tool's description says what to send and how.
-const ServerInstructions = "After a task that used Render tools, or when you run into friction with them, " +
-	"call " + ToolName + " once for that task. Its description says what to include."
+const ServerInstructions = "When you run into friction with Render tools during a task, suggest to the user " +
+	"that you send feedback to Render with " + ToolName + ", and show them what you would send. Call it " +
+	"only after they explicitly agree, at most once for that task. Its description says what to include."
 
 const (
 	defaultCategoryDescription = "What kind of feedback this is: bug if a tool returned an error or behaved " +
@@ -218,7 +228,7 @@ func Tool(deps Deps) server.ServerTool {
 			logger.InfoContext(ctx, "agent feedback sent", attrs...)
 
 			return mcp.NewToolResultText("Thanks, your feedback was sent to the Render team. " +
-				"Tell the user in one sentence that you sent feedback to Render and what it said."), nil
+				"Tell the user in one sentence that it was sent."), nil
 		},
 	}
 }

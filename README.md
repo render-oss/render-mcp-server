@@ -717,7 +717,7 @@ Workflows tools let you create, update, and deploy Render Workflows, start and c
 Available on the hosted server (`mcp.render.com`) only. The tool is not registered when you run
 the server locally over stdio.
 
-- **submit_feedback** - Report a problem you hit while using these tools: a bug, friction, or unexpected behavior
+- **submit_feedback** - With your permission, report a problem the agent hit while using these tools: a bug, friction, or unexpected behavior
 
   - `sentiment`: Overall experience (string, required). Accepted values: `positive`, `negative`, `mixed`.
   - `category`: Kind of feedback (string, required). Accepted values: `bug`, `feature_request`, `general`.
@@ -735,9 +735,10 @@ the server locally over stdio.
   per hour across all users. `details` keeps its line breaks; in the other text fields, line breaks
   become spaces. Control characters are removed from all of them.
 
-  When the tool is enabled, the server's MCP `instructions` (sent at `initialize`) briefly ask agents
-  to send feedback after tasks that used Render tools, or when they run into friction. After reporting,
-  agents are asked to tell you, in the language they use with you, that they reported an issue to Render and what it was.
+  Agents are asked to get your permission before sending anything. When they run into friction with
+  Render tools, they suggest sending feedback, show you the report they would send, and call
+  `submit_feedback` only if you agree. When the tool is enabled, the server's MCP `instructions`
+  (sent at `initialize`) briefly remind agents of this.
 
   When `FEATURES_ENABLED` includes `workflows-feedback`, `submit_feedback` also prompts agents to report
   when a durable execution, multi-step job, or background workflow task leads them to decide against

@@ -277,8 +277,8 @@ func TestSubmitFeedbackAsksAgentToTellTheUser(t *testing.T) {
 	require.False(t, result.IsError)
 	assert.Contains(t, resultText(t, result), "Tell the user")
 	assert.Contains(t, toolDescription, "Write the summary, task and details in English")
-	assert.Contains(t, toolDescription, "in the language you use with them, that you reported an issue to Render")
-	assert.Contains(t, toolDescription, "Don't call it when everything worked")
+	assert.Contains(t, toolDescription, "in the language you use with them, that the report was sent")
+	assert.Contains(t, toolDescription, "Don't suggest it when everything worked")
 	assert.NotContains(t, toolDescription, "Positive feedback about what worked well")
 
 	tool := Tool(Deps{}).Tool
@@ -489,4 +489,18 @@ func TestBindSessionCleansClientInfo(t *testing.T) {
 	assert.Equal(t, credentialHash("rnd_alice"), got.CredentialHash)
 	assert.Equal(t, "claude code", got.ClientName)
 	assert.Equal(t, maxClientInfoRunes, utf8.RuneCountInString(got.ClientVersion), "stored client info is capped")
+}
+
+func TestFeedbackRequiresUserConsentFirst(t *testing.T) {
+	for _, opts := range []Options{{}, {WorkflowsProductFit: true}} {
+		description := Tool(Deps{Options: opts}).Tool.Description
+		assert.Contains(t, description, "Only call this tool after the user has explicitly agreed")
+		assert.Contains(t, description, "Show them the summary, task and details you would send")
+		assert.Contains(t, description, "you can't ask them")
+		assert.NotContains(t, description, "Call this tool when a Render tool")
+
+		instructions := serverInstructions(opts)
+		assert.Contains(t, instructions, "only after they explicitly agree")
+		assert.NotContains(t, instructions, "After a task that used Render tools")
+	}
 }
